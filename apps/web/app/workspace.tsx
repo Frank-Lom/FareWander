@@ -85,7 +85,7 @@ function ResultCard({ trip, oneWay, onSave, onPaidReturn }: {
         {[trip.outbound, trip.inbound].filter((q): q is Quote => q !== null).map((q, i) => <div key={i}><h4>{i === 0 ? 'Outbound' : 'Return'} · {q.fare_mode} · {money(legTotal(q))} per traveler</h4>{q.segments.map((s, j) => <div className="segment" key={j}>{j > 0 && <p>Connection at {s.origin} · {Math.round(
           (Date.parse(s.departure) - Date.parse(q.segments[j - 1].arrival)) / 60000
         )} min layover</p>}<b>{s.flight_number} · {s.origin} → {s.destination}</b><small>{when(s.departure, s.origin)} — {when(s.arrival, s.destination)}</small><dl><dt>Airfare</dt><dd>{money(s.base_cents)}</dd><dt>Taxes</dt><dd>{money(s.taxes_cents)}</dd><dt>Mandatory surcharges</dt><dd>{money(s.mandatory_fees_cents)}</dd><dt>Optional baggage / seats</dt><dd>Unknown</dd></dl></div>)}</div>)}
-        <p>Source: fixture · synthetic observation {new Date(trip.outbound.observed_at).toISOString()}. Prices exclude unknown optional extras. This is not a reservation.</p><a className="text-button" href="https://www.flyfrontier.com/deals/gowild-pass/" target="_blank" rel="noreferrer">Review official GoWild rules ↗</a></details>
+        <p>Source: fixture · synthetic observation {new Date(trip.outbound.observed_at).toISOString()}. Prices exclude unknown optional extras. This is not a reservation.</p><a className="text-button" href="https://booking.flyfrontier.com/Flight/Redirect" target="_blank" rel="noreferrer">Search and confirm directly with Frontier ↗</a><a className="text-button" href="https://www.flyfrontier.com/deals/gowild-pass/" target="_blank" rel="noreferrer">Review official GoWild rules ↗</a></details>
     </div></article>;
 }
 
