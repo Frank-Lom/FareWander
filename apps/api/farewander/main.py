@@ -15,7 +15,7 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import IntegrityError
 
 from .cache import SearchCache
-from .matching import match_trips
+from .matching import ranked_trips
 from .models import AIRPORTS, Search, SearchResponse, WishInput
 from .notifications import preview
 from .providers import FixtureProvider
@@ -125,11 +125,11 @@ def create_app(database_url=None):
         except Exception:
             app.state.metrics["provider_failures"] += 1
             raise HTTPException(503, "Fixture provider unavailable; retry later") from None
-        trips = match_trips(query, quotes)
+        trips, count = ranked_trips(query, quotes, limit=200)
         now = datetime.now(UTC).isoformat()
         result = {"demo": True, "bookable": False, "source": "fixture", "retrieved_at": now,
-                  "cache_ttl_seconds": app.state.cache.ttl, "total_matches": len(trips),
-                  "truncated": len(trips) > 200, "trips": [t.model_dump(mode="json") for t in trips[:200]],
+                  "cache_ttl_seconds": app.state.cache.ttl, "total_matches": count,
+                  "truncated": count > len(trips), "trips": [t.model_dump(mode="json") for t in trips],
                   "notice": "DEMO — synthetic examples, not live or bookable fares. Unknown fees are not zero."}
         app.state.cache.put(key, result)
         app.state.metrics["last_success"] = now
@@ -200,6 +200,11 @@ def create_app(database_url=None):
             raise HTTPException(404, "Wish not found")
         return wish
 
+    @app.get("/api/wishes/{wish_id}")
+    def get_wish(wish_id: str, session=Depends(current_user), db=Depends(db_session)):
+        wish = owned(wish_id, session, db)
+        return {"id": wish.id, **wish.payload, "mode": "demo"}
+
     @app.put("/api/wishes/{wish_id}")
     def update_wish(wish_id: str, payload: WishInput, session=Depends(current_user), db=Depends(db_session)):
         wish = owned(wish_id, session, db)
@@ -218,7 +223,7 @@ def create_app(database_url=None):
     def alert_preview(wish_id: str, session=Depends(current_user), db=Depends(db_session)):
         wish = owned(wish_id, session, db)
         query = WishInput.model_validate(wish.payload).search
-        trips = match_trips(query, app.state.provider.search(query))
+        trips, _ = ranked_trips(query, app.state.provider.search(query), limit=3)
         return {"demo": True, "delivery": "disabled", "alerts": [preview(t) for t in trips[:3]]}
 
     @app.delete("/api/account", status_code=204)

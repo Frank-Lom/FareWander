@@ -40,6 +40,7 @@ def test_auth_csrf_wishes_private_and_delete(client):
     assert client.put(f"/api/wishes/{wish_id}", json={**payload, "name": "Renamed"}, headers=headers).status_code == 200
     assert client.post("/api/auth/logout", headers=headers).status_code == 204
     second = register(client, "someone_else")
+    assert client.get(f"/api/wishes/{wish_id}").status_code == 404
     assert client.get(f"/api/wishes/{wish_id}/preview").status_code == 404
     assert client.delete(f"/api/wishes/{wish_id}", headers=second).status_code == 404
     assert client.get("/api/wishes").json()["wishes"] == []

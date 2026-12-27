@@ -113,3 +113,33 @@ def test_invalid_constraints(kwargs):
 def test_reject_naive_flight_times():
     with pytest.raises(ValidationError):
         Segment(origin="DFW", destination="LAS", departure=datetime(2027, 1, 1), arrival=datetime(2027, 1, 2), flight_number="DEMO", base_cents=1)
+
+
+def test_anywhere_and_reverse_search_use_fixture_routes():
+    anywhere = run(destinations=[], trip_type="one_way")
+    assert {"LAS", "TPA", "SRQ"} <= {t.outbound.segments[-1].destination for t in anywhere}
+    inbound = run(origins=[], destinations=["DFW"], trip_type="one_way")
+    assert len({t.outbound.segments[0].origin for t in inbound}) >= 5
+    assert all(t.outbound.segments[-1].destination == "DFW" and t.inbound is None for t in inbound)
+
+
+def test_separate_return_horizon_and_paid_fallback():
+    options = dict(destinations=["SRQ"], end_date="2027-01-15",
+                   min_stay_hours=24, return_fare="paid")
+    assert not run(**options)
+    trips = run(**options, return_end_date="2027-01-20")
+    assert trips
+    assert all(t.inbound and t.inbound.fare_mode == "paid" and t.stay_hours >= 24 for t in trips)
+    assert any(t.fare_mode == "mixed" for t in trips)
+    assert all(t.outbound.segments[0].departure.date().day == 15 for t in trips)
+
+
+@pytest.mark.parametrize("sort", ["price", "stay", "travel"])
+def test_top_k_matches_full_rank_and_exact_count(sort):
+    from farewander.matching import ranked_trips
+    query = Search(sort=sort, destinations=["LAS", "LGA", "MCO"])
+    quotes = FixtureProvider().search(query)
+    full = match_trips(query, quotes)
+    top, total = ranked_trips(query, quotes, limit=7)
+    assert total == len(full) > 7
+    assert top == full[:7]

@@ -55,3 +55,15 @@ def test_alert_opt_in_dedup_change_threshold_and_worker(client):
     result = run_once(sessions, now)
     assert result["sent"] == 0 and result["scanned"] == 1
     assert run_once(sessions, now)["queued"] == 0
+
+
+def test_fallback_cache_has_byte_budget_and_replacement_accounting():
+    cache = SearchCache(max_memory_bytes=36)
+    cache.put("first", {"value": "123456"})
+    cache.put("second", {"value": "1234567"})
+    assert cache.get("first") is None
+    assert cache.get("second") == {"value": "1234567"}
+    cache.put("second", {"value": "a"})
+    assert cache.memory_bytes == len(b'{"value":"a"}')
+    cache.put("huge", {"value": "x" * 100})
+    assert cache.get("huge") is None

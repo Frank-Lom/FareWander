@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 
-test('demo discovery, detail, budget, empty state and accessibility', async ({ page }, info) => {
+test('demo discovery, detail, budget, empty state and accessibility', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.goto('/');
@@ -14,7 +14,6 @@ test('demo discovery, detail, budget, empty state and accessibility', async ({ p
   const axe = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
   expect(axe.violations).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBeTruthy();
-  await page.screenshot({ path: `test-results/discovery-${info.project.name}.png`, fullPage: true });
   await page.getByLabel('Destination airport codes').fill('');
   await page.getByLabel('Destination airport codes').pressSequentially('LAS, DTW');
   await expect(page.getByLabel('Destination airport codes')).toHaveValue('LAS, DTW');
@@ -39,8 +38,15 @@ test('account, saved dream trips and protected diagnostics', async ({ page }) =>
   await expect(page.getByRole('heading', { name: 'Desert daydream' })).toBeVisible();
   await page.getByRole('button', { name: 'Preview demo alerts' }).click();
   await expect(page.getByRole('heading', { name: 'Demo alert preview · nothing sent' })).toBeVisible();
+  await page.getByRole('link', { name: 'Open and edit search' }).click();
+  await expect(page.getByRole('button', { name: 'Update dream trip' })).toBeVisible();
+  await page.getByLabel('Dream trip name').fill('Desert weekend');
+  await page.getByRole('button', { name: 'Update dream trip' }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Dream trip updated.' })).toBeVisible();
+  await page.getByRole('link', { name: 'Dream trips', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Desert weekend' })).toBeVisible();
   await page.getByRole('button', { name: 'Remove', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Desert daydream' })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Desert weekend' })).toHaveCount(0);
   await page.getByRole('link', { name: 'Diagnostics', exact: true }).click();
   await page.getByLabel('Administrator token').fill('invalid');
   await page.getByRole('button', { name: 'View protected diagnostics' }).click();
@@ -51,4 +57,15 @@ test('API failure exposes an actionable error', async ({ page }) => {
   await page.route('**/api/search', route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ detail: 'Fixture provider unavailable; retry later' }) }));
   await page.goto('/discover');
   await expect(page.locator('.message[role=alert]')).toContainText('Fixture provider unavailable');
+});
+
+test('reverse search and paid return comparison', async ({ page }) => {
+  await page.goto('/discover');
+  await expect(page.locator('.trip-card').first()).toBeVisible();
+  await page.getByRole('button', { name: 'Compare paid returns for this route' }).first().click();
+  await expect(page.locator('.trip-card').first()).toContainText('Demo paid return');
+  await page.getByRole('button', { name: 'Find flights arriving here' }).click();
+  await expect(page.getByLabel('Destination airport codes')).toHaveValue('DFW');
+  await expect(page.locator('.trip-card').first().locator('h3')).toContainText('DFW');
+  await expect(page.locator('.trip-card').first()).not.toContainText('RETURN · UNAVAILABLE');
 });

@@ -31,12 +31,14 @@ class FixtureProvider:
 
     def search(self, query: Search) -> list[Quote]:
         flights = []
-        # DFW is a fixture origin, not an application limitation. Unsupported routes return an empty list.
-        if "DFW" not in query.origins:
-            return flights
         destinations = {"LAS": (2, 1490), "DTW": (3, 1890), "SRQ": (3, 2190),
                         "JFK": (4, 2490), "LGA": (4, 2590), "EWR": (4, 2290),
-                        "DEN": (2, 1690), "MCO": (3, 1990)}
+                        "DEN": (2, 1690), "MCO": (3, 1990), "TPA": (3, 2490)}
+
+        def requested(origin, destination):
+            return (not query.origins or origin in query.origins) and (
+                not query.destinations or destination in query.destinations
+            )
 
         def quote(origin: str, destination: str, day: date, hour: int, duration: int,
                   mode: str, cents: int, suffix: str, capacity=4, connecting=False, unknown=False):
@@ -60,22 +62,27 @@ class FixtureProvider:
                          fare_mode=mode, capacity=capacity, observed_at=OBSERVED_AT,
                          return_status=ReturnStatus.ELIGIBLE)
 
-        for offset in range((query.end_date - query.start_date).days + 1):
+        horizon = query.end_date
+        if query.trip_type == "round_trip" and query.return_end_date is not None:
+            horizon = query.return_end_date
+        for offset in range((horizon - query.start_date).days + 1):
             day = query.start_date + timedelta(days=offset)
             for destination, (duration, cents) in destinations.items():
-                if destination not in query.destinations:
+                outbound = requested("DFW", destination)
+                inbound = requested(destination, "DFW")
+                round_trip = query.trip_type != "one_way"
+                if (outbound and day <= query.end_date) or (round_trip and inbound):
+                    flights.append(quote("DFW", destination, day, 7, duration, "pass", cents, "out"))
+                    flights.append(quote("DFW", destination, day, 9, duration, "paid", 8900 + cents, "out"))
+                    if destination == "LAS":
+                        flights.append(quote("DFW", destination, day, 6, 5, "pass", cents, "connection", connecting=True))
+                        flights.append(quote("DFW", destination, day, 23, 3, "pass", cents, "overnight"))
+                    if destination == "MCO":
+                        flights.append(quote("DFW", destination, day, 11, duration, "pass", cents, "unknown", unknown=True))
+                if destination == "LGA" or not ((inbound and day <= query.end_date) or (round_trip and outbound)):
                     continue
-                flights.append(quote("DFW", destination, day, 7, duration, "pass", cents, "out"))
-                flights.append(quote("DFW", destination, day, 9, duration, "paid", 8900 + cents, "out"))
-                if destination == "LAS":
-                    flights.append(quote("DFW", destination, day, 6, 5, "pass", cents, "connection", connecting=True))
-                    flights.append(quote("DFW", destination, day, 23, 3, "pass", cents, "overnight"))
-                if destination == "MCO":
-                    flights.append(quote("DFW", destination, day, 11, duration, "pass", cents, "unknown", unknown=True))
-                # SRQ intentionally has only paid returns. LGA simulates no return at all.
-                if destination != "LGA":
-                    if destination != "SRQ":
-                        flights.append(quote(destination, "DFW", day, 19, duration, "pass", cents, "back",
-                                             capacity=1 if destination == "JFK" else 4))
-                    flights.append(quote(destination, "DFW", day, 21, duration, "paid", 7900 + cents, "back"))
+                if destination != "SRQ":
+                    flights.append(quote(destination, "DFW", day, 19, duration, "pass", cents, "back",
+                                         capacity=1 if destination == "JFK" else 4))
+                flights.append(quote(destination, "DFW", day, 21, duration, "paid", 7900 + cents, "back"))
         return flights

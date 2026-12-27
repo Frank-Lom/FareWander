@@ -69,7 +69,7 @@ hours and minimum price-drop thresholds. It logs counts and never sends an
 external message. Polling is 1800 seconds plus 0–60 seconds jitter; failures
 back off up to 7200 seconds. It expires sessions and outbox entries. API search
 responses cache for 120 seconds across users when Redis is available; memory
-fallback is bounded to 128 entries. Fixture observations have a fixed synthetic
+fallback is bounded to 128 entries and 8 MiB of serialized results. Fixture observations have a fixed synthetic
 2026-12-01 timestamp. Cache hits retain the original retrieval time.
 
 ## Checks

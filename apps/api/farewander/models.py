@@ -22,6 +22,7 @@ AIRPORTS = [
         ("LAS", "Las Vegas", "America/Los_Angeles"),
         ("DTW", "Detroit", "America/Detroit"),
         ("SRQ", "Sarasota", "America/New_York"),
+        ("TPA", "Tampa", "America/New_York"),
         ("JFK", "New York · JFK", "America/New_York"),
         ("LGA", "New York · LaGuardia", "America/New_York"),
         ("EWR", "Newark", "America/New_York"),
@@ -99,10 +100,12 @@ class Quote(Model):
 
 
 class Search(Model):
-    origins: list[str] = Field(default=["DFW"], min_length=1, max_length=8)
-    destinations: list[str] = Field(default=["LAS", "DTW", "SRQ", "JFK", "LGA", "EWR"], min_length=1, max_length=12)
+    origins: list[str] = Field(default=["DFW"], max_length=8)
+    destinations: list[str] = Field(default=["LAS", "DTW", "SRQ", "JFK", "LGA", "EWR"], max_length=12)
     start_date: date = date(2027, 1, 15)
     end_date: date = date(2027, 1, 18)
+    return_end_date: date | None = None
+    return_fare: Literal["any", "pass", "paid"] = "any"
     party: int = Field(default=2, ge=1, le=9)
     trip_type: Literal["round_trip", "one_way", "same_day"] = "round_trip"
     fare_mode: Literal["pass", "paid", "mixed"] = "mixed"
@@ -130,6 +133,12 @@ class Search(Model):
     def bounds(self):
         if not 0 <= (self.end_date - self.start_date).days <= 31:
             raise ValueError("Search window must be 0–31 days")
+        if not self.origins and (self.trip_type != "one_way" or not self.destinations):
+            raise ValueError("Choose a departure airport, or an arrival airport for inbound one-way search")
+        if self.return_end_date is not None and not (self.end_date <= self.return_end_date and (self.return_end_date - self.start_date).days <= 62):
+            raise ValueError("Return date must be on or after the last departure and within 62 days of the first")
+        if self.return_fare != "any" and self.fare_mode not in ("mixed", self.return_fare):
+            raise ValueError("Return fare conflicts with the selected fare mix")
         if self.max_stay_hours is not None and self.max_stay_hours < self.min_stay_hours:
             raise ValueError("Maximum stay must be at least minimum stay")
         if self.min_layover_minutes > self.max_layover_minutes:
@@ -176,7 +185,7 @@ class AlertRule(Model):
 
 
 class WishInput(Model):
-    name: str = Field(min_length=1, max_length=80)
+    name: str = Field(max_length=80)
     search: Search
     alerts: AlertRule = Field(default_factory=AlertRule)
 

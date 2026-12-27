@@ -5,7 +5,7 @@ import random
 import time
 from datetime import UTC, datetime, timedelta
 from sqlalchemy import delete, func, select
-from .matching import match_trips
+from .matching import ranked_trips
 from .models import WishInput
 from .notifications import enqueue
 from .providers import FixtureProvider
@@ -25,13 +25,18 @@ def run_once(sessions, now=None):
         wishes = list(db.scalars(select(Wish).order_by(Wish.id).offset(start).limit(30)))
         if count > 30 and len(wishes) < 30:
             wishes += list(db.scalars(select(Wish).order_by(Wish.id).limit(30 - len(wishes))))
+        matches = {}
+        provider = FixtureProvider()
         for wish in wishes:
             parsed = WishInput.model_validate(wish.payload)
             if not parsed.alerts.enabled:
                 continue
             scanned += 1
-            trips = match_trips(parsed.search, FixtureProvider().search(parsed.search))
-            for trip in [t for t in trips if t.total_cents is not None][:3]:
+            query = parsed.search
+            key = query.model_dump_json()
+            if key not in matches:
+                matches[key], _ = ranked_trips(query, provider.search(query), limit=3, known_price_only=True)
+            for trip in matches[key]:
                 queued += int(enqueue(db, wish, trip, now))
     return {"event": "fixture_scan", "demo": True, "scanned": scanned, "queued": queued, "sent": 0}
 

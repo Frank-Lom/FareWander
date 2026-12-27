@@ -1,72 +1,140 @@
 import hashlib
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime
+from heapq import nsmallest
 from zoneinfo import ZoneInfo
 
 from .models import Quote, ReturnStatus, Search, Trip, ZONES
 
 
-def match_trips(query: Search, quotes: list[Quote]) -> list[Trip]:
-    def local(dt, airport):
-        return dt.astimezone(ZoneInfo(ZONES.get(airport, "UTC")))
+@dataclass(slots=True)
+class Leg:
+    quote: Quote
+    origin: str
+    destination: str
+    departure: datetime
+    arrival: datetime
+    local_departure: datetime
+    local_arrival: datetime
+    total: int | None
+    duration: float
 
-    def usable(quote):
-        if quote.capacity < query.party or len(quote.segments) - 1 > query.max_stops:
-            return False
-        if query.fare_mode != "mixed" and quote.fare_mode != query.fare_mode:
-            return False
-        for a, b in zip(quote.segments, quote.segments[1:]):
-            minutes = (b.departure - a.arrival).total_seconds() / 60
-            if not query.min_layover_minutes <= minutes <= query.max_layover_minutes:
-                return False
-        return True
+    @classmethod
+    def from_quote(cls, quote):
+        first, last = quote.segments[0], quote.segments[-1]
+        return cls(quote, first.origin, last.destination, first.departure, last.arrival,
+                   first.departure.astimezone(ZoneInfo(ZONES.get(first.origin, "UTC"))),
+                   last.arrival.astimezone(ZoneInfo(ZONES.get(last.destination, "UTC"))),
+                   quote.total, (last.arrival - first.departure).total_seconds())
 
-    usable_quotes = [q for q in quotes if usable(q)]
-    trips = []
-    for out in usable_quotes:
-        first, last = out.segments[0], out.segments[-1]
-        departure = local(first.departure, first.origin)
-        if (first.origin not in query.origins or last.destination not in query.destinations
-                or not query.start_date <= departure.date() <= query.end_date
-                or not query.departure_after <= departure.time() <= query.departure_before):
+
+def usable(query, quote):
+    if quote.capacity < query.party or len(quote.segments) - 1 > query.max_stops:
+        return False
+    if query.fare_mode != "mixed" and quote.fare_mode != query.fare_mode:
+        return False
+    for first, second in zip(quote.segments, quote.segments[1:]):
+        minutes = (second.departure - first.arrival).total_seconds() / 60
+        if not query.min_layover_minutes <= minutes <= query.max_layover_minutes:
+            return False
+    return True
+
+
+def eligible_returns(query, outbound, reverse_legs):
+    return_end = query.return_end_date or query.end_date
+    for back in reverse_legs:
+        departure = back.local_departure
+        if not query.start_date <= departure.date() <= return_end:
             continue
-        returns = []
-        if query.trip_type != "one_way":
-            for back in usable_quotes:
-                a, b = back.segments[0], back.segments[-1]
-                if a.origin != last.destination or b.destination != first.origin:
-                    continue
-                stay = (a.departure - last.arrival).total_seconds() / 3600
-                if stay < query.min_stay_hours or (query.max_stay_hours is not None and stay > query.max_stay_hours):
-                    continue
-                if not query.return_after <= local(a.departure, a.origin).time() <= query.return_before:
-                    continue
-                # Day trip must leave AND get home on the originating airport's calendar day.
-                if query.trip_type == "same_day" and (
-                    local(a.departure, a.origin).date() != local(last.arrival, last.destination).date()
-                    or local(b.arrival, b.destination).date() != departure.date()
-                ):
-                    continue
-                returns.append(back)
-        for back in returns or [None]:
-            if query.trip_type == "same_day" and back is None:
+        if not query.return_after <= departure.time() <= query.return_before:
+            continue
+        if query.return_fare != "any" and back.quote.fare_mode != query.return_fare:
+            continue
+        stay = (back.departure - outbound.arrival).total_seconds() / 3600
+        if stay < query.min_stay_hours:
+            continue
+        if query.max_stay_hours is not None and stay > query.max_stay_hours:
+            continue
+        if query.trip_type == "same_day" and (
+            departure.date() != outbound.local_arrival.date()
+            or back.local_arrival.date() != outbound.local_departure.date()
+        ):
+            continue
+        yield back, round(stay, 2)
+
+
+def ranked_trips(query: Search, quotes: list[Quote], *, limit=None, known_price_only=False):
+    """Return the best trips and exact count, materializing models only for retained matches."""
+    legs = [Leg.from_quote(quote) for quote in quotes if usable(query, quote)]
+    routes = defaultdict(list)
+    if query.trip_type != "one_way":
+        for leg in legs:
+            routes[leg.origin, leg.destination].append(leg)
+
+    count = 0
+
+    def candidates():
+        nonlocal count
+        for out in legs:
+            departure = out.local_departure
+            if query.origins and out.origin not in query.origins:
                 continue
-            complete = query.trip_type == "one_way" or back is not None
-            cost = None
-            if complete and out.total is not None and (back is None or back.total is not None):
-                cost = out.total + (back.total if back else 0)
-            total = cost * query.party if cost is not None else None
-            if query.max_total_cents is not None and (total is None or total > query.max_total_cents):
+            if query.destinations and out.destination not in query.destinations:
                 continue
-            mode = "mixed" if back and back.fare_mode != out.fare_mode else out.fare_mode
-            ident = hashlib.sha256(f"{out.id}/{back.id if back else 'none'}/{query.party}".encode()).hexdigest()[:20]
-            trips.append(Trip(id=ident, outbound=out, inbound=back, party=query.party, fare_mode=mode,
-                              return_status=back.return_status if back else ReturnStatus.UNKNOWN if query.trip_type == "one_way" else ReturnStatus.MISSING,
-                              stay_hours=round((back.segments[0].departure - last.arrival).total_seconds() / 3600, 2) if back else None,
-                              per_person_cents=cost, total_cents=total,
-                              outbound_party_cents=out.total * query.party if out.total is not None else None))
-    def sort_key(trip):
-        price = trip.total_cents if trip.total_cents is not None else float("inf")
-        travel = sum((q.segments[-1].arrival - q.segments[0].departure).total_seconds() for q in [trip.outbound, trip.inbound] if q)
-        primary = price if query.sort == "price" else (trip.stay_hours if trip.stay_hours is not None else float("inf")) if query.sort == "stay" else travel
-        return (primary, price, trip.outbound.segments[0].departure,
-                trip.inbound.segments[0].departure if trip.inbound else trip.outbound.segments[0].departure, trip.id)
-    return sorted(trips, key=sort_key)
+            if not query.start_date <= departure.date() <= query.end_date:
+                continue
+            if not query.departure_after <= departure.time() <= query.departure_before:
+                continue
+            if query.trip_type == "one_way":
+                returns = [(None, None)]
+            else:
+                returns = list(eligible_returns(query, out, routes[out.destination, out.origin]))
+                if not returns and query.trip_type == "round_trip" and query.return_fare == "any":
+                    returns = [(None, None)]
+            for back, stay in returns:
+                cost = None
+                if out.total is not None:
+                    if back is not None and back.total is not None:
+                        cost = out.total + back.total
+                    elif query.trip_type == "one_way":
+                        cost = out.total
+                total = cost * query.party if cost is not None else None
+                if total is None and (known_price_only or query.max_total_cents is not None):
+                    continue
+                if query.max_total_cents is not None and total > query.max_total_cents:
+                    continue
+                price = total if total is not None else float("inf")
+                primary = price
+                if query.sort == "stay":
+                    primary = stay if stay is not None else float("inf")
+                elif query.sort == "travel":
+                    primary = out.duration + (back.duration if back else 0)
+                raw_id = f"{out.quote.id}/{back.quote.id if back else 'none'}/{query.party}"
+                ident = hashlib.sha256(raw_id.encode()).hexdigest()[:20]
+                key = (primary, price, out.departure, back.departure if back else out.departure, ident)
+                count += 1
+                yield key, out, back, stay, cost, total
+
+    if limit is not None:
+        best = nsmallest(limit, candidates(), key=lambda item: item[0])
+    else:
+        best = sorted(candidates(), key=lambda item: item[0])
+
+    trips = []
+    for key, out, back, stay, cost, total in best:
+        mode = out.quote.fare_mode
+        if back and back.quote.fare_mode != mode:
+            mode = "mixed"
+        status = ReturnStatus.UNKNOWN if query.trip_type == "one_way" else ReturnStatus.MISSING
+        if back:
+            status = back.quote.return_status
+        trips.append(Trip(id=key[-1], outbound=out.quote, inbound=back.quote if back else None,
+                          party=query.party, fare_mode=mode, return_status=status, stay_hours=stay,
+                          per_person_cents=cost, total_cents=total,
+                          outbound_party_cents=out.total * query.party if out.total is not None else None))
+    return trips, count
+
+
+def match_trips(query: Search, quotes: list[Quote]) -> list[Trip]:
+    return ranked_trips(query, quotes)[0]
