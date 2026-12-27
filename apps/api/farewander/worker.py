@@ -14,7 +14,8 @@ from .provider_pool import Capabilities, ProviderPool, Source
 from .models import WishInput
 from .notifications import enqueue, preview
 from .providers import FixtureProvider
-from .storage import AlertEvent, DiscordChannel, RuntimeSetting, ScanRun, Session, Wish, WorkerState, make_database
+from .storage import (AdminAudit, AlertEvent, DiscordChannel, RuntimeSetting, ScanRun, Session,
+                      Wish, WorkerState, make_database)
 
 
 def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, history_days=30):
@@ -36,10 +37,13 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
         max_wishes = min(30, max(1, int(schedule_config.get("max_wishes_per_run", max_wishes))))
         history_days = min(90, max(1, int(schedule_config.get(
             "history_days", os.getenv("FARE_HISTORY_DAYS", str(history_days))))))
+        audit_days = min(365, max(1, int(schedule_config.get("audit_days", 90))))
         channels_row = db.get(RuntimeSetting, "notification_channels")
         channels = channels_row.value if channels_row else {}
         db.execute(delete(Session).where(Session.expires < int(now.timestamp())))
         db.execute(delete(AlertEvent).where(AlertEvent.created_at < (now - timedelta(days=30)).isoformat()))
+        db.execute(delete(AdminAudit).where(
+            AdminAudit.created_at < (now - timedelta(days=audit_days)).isoformat()))
         db.commit()
         # Stable rotation avoids starving wishes beyond the per-run budget.
         count = db.scalar(select(func.count(Wish.id)))

@@ -499,7 +499,7 @@ def create_app(database_url=None):
     def admin_dashboard(db=Depends(db_session)):
         schedule_row = db.get(RuntimeSetting, "schedule")
         schedule_data = schedule_row.value if schedule_row else {
-            "interval_seconds": 1800, "max_wishes_per_run": 30, "history_days": 30}
+            "interval_seconds": 1800, "max_wishes_per_run": 30, "history_days": 30, "audit_days": 90}
         flag_row = db.get(RuntimeSetting, "flags")
         flags = flag_row.value if flag_row else {"maintenance": False, "calendar_enabled": True}
         channels_row = db.get(RuntimeSetting, "notification_channels")

@@ -189,7 +189,8 @@ message, so use only a controlled destination. Do not enable paid provider
 usage or outbound notifications as part of routine deployment.
 
 Workers read the database schedule and retain fare history for its configured
-1–90 day window. Scan/delivery history is trimmed to 30 days; administrative
-audit rows are bounded at 10,000. Dashboard storage figures are estimates from
+1–90 day window and administrative audit rows for 1–365 days (default 90).
+Scan and delivery history is trimmed to 30 days; audit rows also have a hard
+10,000-row cap. Dashboard storage figures are estimates from
 PostgreSQL and the API container; check host and Docker metrics for the
 production baseline. Round 4 adds the additive Alembic migration `0003`.

@@ -66,6 +66,7 @@ class ScheduleUpdate(BaseModel):
     interval_seconds: int = Field(ge=300, le=86400)
     max_wishes_per_run: int = Field(ge=1, le=30)
     history_days: int = Field(ge=1, le=90)
+    audit_days: int = Field(default=90, ge=1, le=365)
 
 
 class FlagsUpdate(BaseModel):

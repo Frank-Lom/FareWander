@@ -66,9 +66,10 @@ def test_admin_dashboard_roles_schedule_scan_and_maintenance(client):
     assert client.patch(f"/api/admin/users/{user_id}", headers=admin_headers(), json={"active": True, "role": "admin"}).json()["role"] == "admin"
 
     schedule = client.put("/api/admin/schedule", headers=admin_headers(), json={
-        "interval_seconds": 3600, "max_wishes_per_run": 12, "history_days": 21,
+        "interval_seconds": 3600, "max_wishes_per_run": 12, "history_days": 21, "audit_days": 14,
     })
     assert schedule.status_code == 200 and schedule.json()["interval_seconds"] == 3600
+    assert schedule.json()["audit_days"] == 14
     queued = client.post("/api/admin/scans", headers=admin_headers())
     assert queued.status_code == 202
     with ident() as db:
@@ -96,6 +97,15 @@ def test_admin_dashboard_roles_schedule_scan_and_maintenance(client):
 
 
 def test_private_worker_consumes_admin_scan_request_and_records_health(client):
+    client.put("/api/admin/schedule", headers=admin_headers(), json={
+        "interval_seconds": 1800, "max_wishes_per_run": 30,
+        "history_days": 30, "audit_days": 1,
+    })
+    with client.app.state.sessions() as db:
+        db.add(AdminAudit(id="old-audit-row", actor="owner-token", action="test",
+                          target="test", detail={},
+                          created_at=(datetime.now(UTC).replace(year=datetime.now(UTC).year - 1)).isoformat()))
+        db.commit()
     requested = client.post("/api/admin/scans", headers=admin_headers()).json()["id"]
     result = run_once(client.app.state.sessions, scan_id=requested)
     assert result["demo"] is True and result["sent"] == 0
@@ -104,6 +114,7 @@ def test_private_worker_consumes_admin_scan_request_and_records_health(client):
         assert scan.status == "succeeded"
         assert scan.finished_at and scan.scanned == 0
         assert db.scalar(select(ScanRun).where(ScanRun.status == "succeeded"))
+        assert db.get(AdminAudit, "old-audit-row") is None
 
 
 def test_email_delivery_is_opt_in_deduplicated_and_testable_without_network(client, monkeypatch, tmp_path):
