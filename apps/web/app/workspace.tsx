@@ -1,14 +1,23 @@
 'use client';
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
+import FareCalendar, { type CalendarDay } from './fare-calendar';
+import DiscordSettings from './discord-settings';
+
+type History = {
+  observations: { label: string; source: string; demo: boolean; fare_mode: string; current_cents: number | null;
+    available: boolean; first_seen: string; last_seen: string }[];
+  changes: { label: string; demo: boolean; changed_at: string; old_cents: number | null;
+    new_cents: number | null; available: boolean }[];
+};
 
 type Segment = { origin: string; destination: string; departure: string; arrival: string; flight_number: string; base_cents: number; taxes_cents: number | null; mandatory_fees_cents: number | null; baggage_cents: number | null };
 type Quote = { segments: Segment[]; fare_mode: string; observed_at: string; conditions: string };
-type Trip = { id: string; outbound: Quote; inbound: Quote | null; party: number; total_cents: number | null; per_person_cents: number | null; outbound_party_cents: number | null; stay_hours: number | null; fare_mode: string; return_status: string };
-type Search = { origins: string[]; destinations: string[]; start_date: string; end_date: string; return_end_date: string | null; return_fare: 'any' | 'paid' | 'pass'; party: number; trip_type: string; fare_mode: string; min_stay_hours: number; max_stay_hours: number | null; max_stops: number; max_total_cents: number | null; departure_after: string; departure_before: string; return_after: string; return_before: string; sort: string };
-type Alerts = { enabled: boolean; timezone: string; quiet_start: number; quiet_end: number; minimum_drop_cents: number };
+type Trip = { id: string; outbound: Quote; inbound: Quote | null; party: number; total_cents: number | null; per_person_cents: number | null; outbound_party_cents: number | null; stay_hours: number | null; fare_mode: string; return_status: string; alternate_return: boolean };
+type Search = { origins: string[]; destinations: string[]; start_date: string; end_date: string; return_end_date: string | null; alternate_returns: boolean; return_fare: 'any' | 'paid' | 'pass'; party: number; trip_type: string; fare_mode: string; min_stay_hours: number; max_stay_hours: number | null; max_stops: number; max_total_cents: number | null; departure_after: string; departure_before: string; return_after: string; return_before: string; sort: string };
+type Alerts = { enabled: boolean; discord?: boolean; timezone: string; quiet_start: number; quiet_end: number; minimum_drop_cents: number };
 type Wish = { id: string; name: string; search: Search; alerts: Alerts };
-const defaults: Search = { origins: ['DFW'], destinations: ['LAS', 'DTW', 'SRQ', 'JFK', 'LGA', 'EWR'], start_date: '2027-01-15', end_date: '2027-01-18', return_end_date: null, return_fare: 'any', party: 2, trip_type: 'round_trip', fare_mode: 'mixed', min_stay_hours: 3, max_stay_hours: null, max_stops: 1, max_total_cents: null, departure_after: '00:00', departure_before: '23:59', return_after: '00:00', return_before: '23:59', sort: 'price' };
+const defaults: Search = { origins: ['DFW'], destinations: ['LAS', 'DTW', 'SRQ', 'JFK', 'LGA', 'EWR'], start_date: '2027-01-15', end_date: '2027-01-18', return_end_date: null, alternate_returns: false, return_fare: 'any', party: 2, trip_type: 'round_trip', fare_mode: 'mixed', min_stay_hours: 3, max_stay_hours: null, max_stops: 1, max_total_cents: null, departure_after: '00:00', departure_before: '23:59', return_after: '00:00', return_before: '23:59', sort: 'price' };
 const cities: Record<string, string> = { LAS: 'Las Vegas', DTW: 'Detroit', SRQ: 'Sarasota', TPA: 'Tampa', JFK: 'New York', LGA: 'New York', EWR: 'Newark', DEN: 'Denver', MCO: 'Orlando', DFW: 'Dallas–Fort Worth' };
 const zones: Record<string, string> = { DFW: 'America/Chicago', LAS: 'America/Los_Angeles', DEN: 'America/Denver', DTW: 'America/Detroit' };
 const descriptions: Record<string, string> = { LAS: 'A little desert, a little after dark.', DTW: 'Good food. Great art. A fresh perspective.', SRQ: 'Trade your routine for a little Gulf breeze.', JFK: 'Your next New York minute.', LGA: 'A city with a thousand possibilities.', EWR: 'A new way into the city.', DEN: 'Follow the mountains west.', MCO: 'Make room for a little sunshine.' };
@@ -42,17 +51,22 @@ function ResultCard({ trip, oneWay, onSave, onPaidReturn }: {
 }) {
   const out = trip.outbound.segments, first = out[0], last = out[out.length - 1];
   const destination = last.destination;
+  const returnAirport = trip.inbound?.segments[0].origin || destination;
   return <article className={`trip-card destination-${destination}`}>
     <div className="destination-art" aria-hidden="true"><span className="art-orbit" /><span className="art-sun" /><span className="art-hill hill-one" /><span className="art-hill hill-two" /><span className="art-caption">{destination} / A CHANGE OF SCENERY</span></div>
     <div className="trip-content"><div className="card-top"><span className="tag">DEMO · {trip.fare_mode === 'mixed' ? 'PASS + PAID' : `${trip.fare_mode.toUpperCase()} FARE`}</span><button className="icon-button" onClick={onSave} aria-label={`Save ${cities[destination] || destination} trip`}>♡</button></div>
       <h3>{cities[destination] || destination} <span>{destination}</span></h3><p className="description">{descriptions[destination] || 'Somewhere new is waiting.'}</p>
       <div className="itinerary"><div><span className="leg-label">OUTBOUND · {out.length === 1 ? 'NONSTOP' : `${out.length - 1} STOP`}</span><strong>{first.origin} <span aria-hidden="true">→</span> {destination}</strong><small>{when(first.departure, first.origin)}</small><small>Arrives {when(last.arrival, destination)}</small></div>
-        {!oneWay && <div><span className="leg-label">RETURN · {trip.inbound ? trip.inbound.fare_mode.toUpperCase() : 'UNAVAILABLE'}</span><strong>{destination} <span aria-hidden="true">→</span> {first.origin}</strong><small>{trip.inbound ? when(trip.inbound.segments[0].departure, destination) : 'No return quote in fixture'}</small><small>{trip.stay_hours === null ? 'Trip total incomplete' : `${trip.stay_hours} hours to explore`}</small></div>}</div>
+        {!oneWay && <div><span className="leg-label">RETURN · {trip.inbound ? trip.inbound.fare_mode.toUpperCase() : 'UNAVAILABLE'}</span><strong>{returnAirport} <span aria-hidden="true">→</span> {first.origin}</strong><small>{trip.inbound ? when(trip.inbound.segments[0].departure, returnAirport) : 'No return quote in fixture'}</small><small>{trip.stay_hours === null ? 'Trip total incomplete' : `${trip.stay_hours} hours to explore`}</small></div>}</div>
       {!oneWay && <p className={`return-state ${trip.inbound ? '' : 'warning'}`}>
         {trip.inbound?.fare_mode === 'paid' ? 'Demo paid return · separate fare' : statusText[trip.return_status]}
       </p>}
+      {trip.alternate_return && <p className="return-state warning">
+        Return departs from {returnAirport}. Allow at least 3 hours for the transfer from {destination}.
+        Ground transport and its cost are separate.
+      </p>}
       {onPaidReturn && <button className="text-button" onClick={onPaidReturn}>Compare paid returns for this route</button>}
-      <div className="price-row"><div><span className="price">{money(trip.total_cents)}</span><small>demo trip total · {trip.party} travelers</small></div><div className="per-person">{money(trip.per_person_cents)}<small>per traveler</small></div></div>
+      <div className="price-row"><div><span className="price">{money(trip.total_cents)}</span><small>{trip.alternate_return ? 'demo flights subtotal' : 'demo trip total'} · {trip.party} travelers</small></div><div className="per-person">{money(trip.per_person_cents)}<small>per traveler</small></div></div>
       <details className="breakdown"><summary>View trip & price details <span aria-hidden="true">↗</span></summary><p><b>Demo only. No booking is available.</b> {trip.outbound.conditions}</p>
         {[trip.outbound, trip.inbound].filter((q): q is Quote => q !== null).map((q, i) => <div key={i}><h4>{i === 0 ? 'Outbound' : 'Return'} · {q.fare_mode} · {money(legTotal(q))} per traveler</h4>{q.segments.map((s, j) => <div className="segment" key={j}>{j > 0 && <p>Connection at {s.origin} · {Math.round(
           (Date.parse(s.departure) - Date.parse(q.segments[j - 1].arrival)) / 60000
@@ -73,6 +87,10 @@ export default function FareWander({ view }: { view: 'discover' | 'wishes' | 'di
   const [totalMatches, setTotalMatches] = useState(0), [visibleCount, setVisibleCount] = useState(6);
   const [submittedQuery, setSubmittedQuery] = useState<Search>(defaults);
   const [wishId, setWishId] = useState('');
+  const [calendar, setCalendar] = useState<CalendarDay[]>([]);
+  const [calendarQuery, setCalendarQuery] = useState<Search>(defaults);
+  const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const [history, setHistory] = useState<History | null>(null);
   const [truncated, setTruncated] = useState(false);
   const request = useRef<AbortController | null>(null);
   const applyQuery = useCallback((next: Search) => {
@@ -82,7 +100,7 @@ export default function FareWander({ view }: { view: 'discover' | 'wishes' | 'di
   }, []);
   const update = (key: keyof Search, value: Search[keyof Search]) => { setQuery(q => ({ ...q, [key]: value })); if (key === 'origins') setOriginInput((value as string[]).join(', ')); if (key === 'destinations') setDestinationInput((value as string[]).join(', ')); };
   const loadWishes = useCallback(async () => { const data = await api('/wishes'); setWishes(data.wishes); }, []);
-  const search = useCallback(async (q: Search) => {
+  const search = useCallback(async (q: Search, keepCalendar = false) => {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
@@ -97,12 +115,18 @@ export default function FareWander({ view }: { view: 'discover' | 'wishes' | 'di
       });
       if (controller.signal.aborted) return;
       setTrips(result.trips);
+      if (!keepCalendar) {
+        setCalendar(result.calendar || []);
+        setCalendarQuery(q);
+        setSelectedDay(null);
+      }
       setTotalMatches(result.total_matches);
       setTruncated(result.truncated);
       setRetrieved(result.retrieved_at);
     } catch (e) {
       if (controller.signal.aborted) return;
       setTrips([]);
+      if (!keepCalendar) setCalendar([]);
       setTotalMatches(0);
       setRetrieved('');
       setTruncated(false);
@@ -155,6 +179,26 @@ export default function FareWander({ view }: { view: 'discover' | 'wishes' | 'di
     } catch (e) {
       setError((e as Error).message);
     }
+  }
+
+  function selectDay(date: string) {
+    setSelectedDay(date);
+    const returnEnd = calendarQuery.trip_type === 'round_trip'
+      ? calendarQuery.return_end_date ?? calendarQuery.end_date : null;
+    void search({ ...calendarQuery, start_date: date, end_date: date, return_end_date: returnEnd }, true);
+  }
+
+  async function toggleDelivery(wish: Wish) {
+    try {
+      await api(`/wishes/${wish.id}`, {
+        method: 'PUT', headers: { 'X-CSRF-Token': csrf },
+        body: JSON.stringify({
+          name: wish.name, search: wish.search,
+          alerts: { ...wish.alerts, enabled: wish.alerts.discord ? wish.alerts.enabled : true, discord: !wish.alerts.discord },
+        }),
+      });
+      await loadWishes();
+    } catch (e) { setError((e as Error).message); }
   }
 
   function routeSearch(trip: Trip): Search {
@@ -212,8 +256,14 @@ export default function FareWander({ view }: { view: 'discover' | 'wishes' | 'di
             {query.fare_mode !== 'pass' && <option value="paid">Paid return</option>}
           </select></label>
         </div>}
+        {query.trip_type === 'round_trip' && <label className="checkbox">
+          <input type="checkbox" checked={query.alternate_returns}
+            onChange={e => update('alternate_returns', e.target.checked)} /> Include nearby return airports
+        </label>}
         <details className="advanced"><summary>Departure times, connections & favorite airports</summary><div className="filter-row"><label>Outbound after · local<input type="time" value={query.departure_after} onChange={e => update('departure_after', e.target.value)} /></label><label>Outbound before · local<input type="time" value={query.departure_before} onChange={e => update('departure_before', e.target.value)} /></label><label>Return after · local<input type="time" value={query.return_after} onChange={e => update('return_after', e.target.value)} /></label><label>Return before · local<input type="time" value={query.return_before} onChange={e => update('return_before', e.target.value)} /></label><label>Maximum stops<select value={query.max_stops} onChange={e => update('max_stops', +e.target.value)}><option value="0">Nonstop</option><option value="1">1 stop</option><option value="2">2 stops</option></select></label></div><div className="favorite-row"><span>Favorite origins:</span>{favorites.map(code => <button key={code} type="button" className="chip" onClick={() => update('origins', [code])}>{code}</button>)}<button type="button" className="text-button" onClick={favorite}>Save current origins</button></div></details>
       </form><p className="search-note">Demo routes connect DFW and selected airports. Leave destinations blank to explore every fixture route. Returns default to the latest departure date. Set a later return date to allow longer stays.</p></section>
+      <FareCalendar days={calendar} party={calendarQuery.party} selected={selectedDay} onSelect={selectDay}
+        onClear={() => { void search(calendarQuery); }} />
       <section className="results" aria-labelledby="results-title" aria-busy={loading}><div className="results-heading"><div><span className="eyebrow">A FEW PLACES TO START</span><h2 id="results-title" tabIndex={-1}>A change of scenery awaits<span>.</span></h2><p aria-live="polite">{loading ? 'Putting the whole journey together…' : `${totalMatches} demo trip combinations · ${submittedQuery.party} travelers`} {truncated && !loading && <span> · Showing the top 200</span>} {retrieved && !loading && <span>· Fixture retrieved {new Date(retrieved).toLocaleTimeString()}</span>}</p></div><label>Sort by<select value={query.sort} onChange={e => { const next = { ...query, sort: e.target.value }; setQuery(next); search(next); }}><option value="price">Lowest trip total</option><option value="stay">Shortest stay</option><option value="travel">Shortest flight time</option></select></label></div>
       <div className="results-notice"><span aria-hidden="true">ⓘ</span><p><b>These are possibilities, not promises.</b> Every result is synthetic demo data. Nothing is held or booked. Optional extras may cost more. Live GoWild access has not been verified.</p></div>
       {loading ? <div className="loading-state" role="status">Looking for a little possibility<span>Comparing fixture outbound and return options…</span></div> : trips.length ? <><div className="trip-grid">{trips.slice(0, visibleCount).map(t => <ResultCard key={t.id} trip={t} oneWay={submittedQuery.trip_type === 'one_way'}
@@ -221,7 +271,27 @@ export default function FareWander({ view }: { view: 'discover' | 'wishes' | 'di
         onPaidReturn={submittedQuery.trip_type !== 'one_way' && submittedQuery.return_fare !== 'paid' && t.inbound?.fare_mode !== 'paid'
           ? () => comparePaidReturns(t) : undefined} />)}</div>{visibleCount < trips.length && <button className="load-more" onClick={() => setVisibleCount(c => c + 6)}>Explore more demo combinations ↓</button>}</> : <div className="empty-state"><span aria-hidden="true">↗</span><h3>No fixture matches this time.</h3><p>Try DFW to LAS, DTW or SRQ, a larger budget, or a more flexible stay.</p><button onClick={() => { applyQuery(defaults); search(defaults); }}>Reset to demo search</button></div>}
       </section><section className="save-panel"><div><span className="eyebrow">KEEP THE POSSIBILITY</span><h2>Some trips are worth wishing for.</h2><p>Save your current search as a dream trip. Demo alerts stay in the preview outbox.</p></div><div><label>Dream trip name<input value={wishName} maxLength={80} onChange={e => setWishName(e.target.value)} /></label><button onClick={() => { void saveWish(); }}>{wishId ? "Update dream trip" : "Save this search ♡"}</button></div></section></>}
-      {view === 'wishes' && <section className="inner-page"><span className="eyebrow">YOUR PERSONAL SOMEWHERE LIST</span><h1>Keep a little<br /><em>possibility.</em></h1><p className="intro">Private saved constraints for the trips you keep thinking about. All matches and alert previews use demo fixtures.</p>{!username ? <div className="empty-state"><h2>Your next chapter starts here.</h2><p>Sign in to save dream trips across devices.</p><button onClick={() => setAccountOpen(true)}>Sign in / create account</button></div> : <><section className="preferences"><h2>New wish & demo alert preferences</h2><p>This saves the default DFW fixture search; use Discover for custom constraints. No external alerts are sent.</p><label>Wish name<input value={wishName} maxLength={80} onChange={e => setWishName(e.target.value)} /></label><label className="checkbox"><input type="checkbox" checked={alerts.enabled} onChange={e => setAlerts({ ...alerts, enabled: e.target.checked })} /> Opt into the demo preview outbox</label><div className="filter-row"><label>IANA timezone<input value={alerts.timezone} onChange={e => setAlerts({ ...alerts, timezone: e.target.value })} /></label><label>Quiet from (hour)<input type="number" min="0" max="23" value={alerts.quiet_start} onChange={e => setAlerts({ ...alerts, quiet_start: +e.target.value })} /></label><label>Quiet until (hour)<input type="number" min="0" max="23" value={alerts.quiet_end} onChange={e => setAlerts({ ...alerts, quiet_end: +e.target.value })} /></label><label>Minimum price drop (USD)<input type="number" min="0" value={alerts.minimum_drop_cents / 100} onChange={e => setAlerts({ ...alerts, minimum_drop_cents: Math.round(+e.target.value * 100) })} /></label></div><button onClick={() => { void saveWish(); }}>Save demo wish</button></section><div className="wish-grid">{wishes.map(w => <article className="wish-card" key={w.id}><span className="tag">DEMO DREAM TRIP</span><h2>{w.name}</h2><p>{w.search.origins.join(', ') || 'Any fixture origin'} → {w.search.destinations.join(', ') || 'Anywhere'}</p><p>{w.search.start_date} – {w.search.end_date} · {w.search.party} travelers</p><small>Preview outbox {w.alerts.enabled ? 'opted in' : 'disabled'} · External delivery disabled</small><div className="wish-actions"><Link className="text-button" href={`/discover?wish=${w.id}`}>Open and edit search</Link><button onClick={async () => { try { setPreview(await api(`/wishes/${w.id}/preview`)); } catch (e) { setError((e as Error).message); } }}>Preview demo alerts</button><button className="text-button" onClick={async () => { try { await api(`/wishes/${w.id}`, { method: 'DELETE', headers: { 'X-CSRF-Token': csrf } }); await loadWishes(); } catch (e) { setError((e as Error).message); } }}>Remove</button></div></article>)}</div>{wishes.length === 0 && <p className="empty-state">No wishes yet. Save a search from Discover.</p>}{preview !== null && <section className="preview"><h2>Demo alert preview · nothing sent</h2><pre>{JSON.stringify(preview, null, 2)}</pre><button onClick={() => setPreview(null)}>Close preview</button></section>}</>}</section>}
+      {view === 'wishes' && <section className="inner-page"><span className="eyebrow">YOUR PERSONAL SOMEWHERE LIST</span><h1>Keep a little<br /><em>possibility.</em></h1><p className="intro">Private saved constraints for the trips you keep thinking about. All matches and alert previews use demo fixtures.</p>{!username ? <div className="empty-state"><h2>Your next chapter starts here.</h2><p>Sign in to save dream trips across devices.</p><button onClick={() => setAccountOpen(true)}>Sign in / create account</button></div> : <><section className="preferences"><h2>New wish & demo alert preferences</h2><p>Save the default DFW search here or use Discover for custom routes. Enable demo scanning to build history.</p><label>Wish name<input value={wishName} maxLength={80} onChange={e => setWishName(e.target.value)} /></label><label className="checkbox"><input type="checkbox" checked={alerts.enabled} onChange={e => setAlerts({ ...alerts, enabled: e.target.checked })} /> Scan this wish for demo matches and history</label><div className="filter-row"><label>IANA timezone<input value={alerts.timezone} onChange={e => setAlerts({ ...alerts, timezone: e.target.value })} /></label><label>Quiet from (hour)<input type="number" min="0" max="23" value={alerts.quiet_start} onChange={e => setAlerts({ ...alerts, quiet_start: +e.target.value })} /></label><label>Quiet until (hour)<input type="number" min="0" max="23" value={alerts.quiet_end} onChange={e => setAlerts({ ...alerts, quiet_end: +e.target.value })} /></label><label>Minimum price drop (USD)<input type="number" min="0" value={alerts.minimum_drop_cents / 100} onChange={e => setAlerts({ ...alerts, minimum_drop_cents: Math.round(+e.target.value * 100) })} /></label></div><button onClick={() => { void saveWish(); }}>Save demo wish</button></section><DiscordSettings api={api} csrf={csrf} /><div className="wish-grid">{wishes.map(w => <article className="wish-card" key={w.id}><span className="tag">DEMO DREAM TRIP</span><h2>{w.name}</h2><p>{w.search.origins.join(', ') || 'Any fixture origin'} → {w.search.destinations.join(', ') || 'Anywhere'}</p><p>{w.search.start_date} – {w.search.end_date} · {w.search.party} travelers</p><small>Preview outbox {w.alerts.enabled ? 'opted in' : 'disabled'} · Discord {w.alerts.discord ? 'opted in' : 'off'}</small><div className="wish-actions">
+      <button className="text-button" onClick={() => { void toggleDelivery(w); }}>{w.alerts.discord ? 'Turn off Discord' : 'Opt into Discord'}</button>
+      <button className="text-button" onClick={async () => {
+        try { setHistory(await api(`/wishes/${w.id}/history`)); } catch (e) { setError((e as Error).message); }
+      }}>Fare history</button><Link className="text-button" href={`/discover?wish=${w.id}`}>Open and edit search</Link><button onClick={async () => { try { setPreview(await api(`/wishes/${w.id}/preview`)); } catch (e) { setError((e as Error).message); } }}>Preview demo alerts</button><button className="text-button" onClick={async () => { try { await api(`/wishes/${w.id}`, { method: 'DELETE', headers: { 'X-CSRF-Token': csrf } }); await loadWishes(); } catch (e) { setError((e as Error).message); } }}>Remove</button></div></article>)}</div>{wishes.length === 0 && <p className="empty-state">No wishes yet. Save a search from Discover.</p>}{history && <section className="preferences" aria-labelledby="history-title">
+      <h2 id="history-title">Fare and availability history</h2>
+      {history.observations.length ? <ul className="fare-history">
+        {history.observations.map((item, index) => <li key={index}>
+          <strong>{item.label}</strong> · {item.demo ? 'Demo' : item.source} · {item.fare_mode} · {item.party} travelers
+          <span>{item.available ? money(item.current_cents) : 'Missing in latest complete scan'}</span>
+          <small>First seen {new Date(item.first_seen).toLocaleString()} · last seen {new Date(item.last_seen).toLocaleString()}</small>
+        </li>)}
+      </ul> : <p>History appears after an opted-in wish completes a scan.</p>}
+      {history.changes.length > 0 && <><h3>Recent changes</h3><ul className="fare-history">
+        {history.changes.map((item, index) => <li key={index}>
+          <strong>{item.label}</strong> · {item.demo ? 'Demo' : 'Observed'} · {new Date(item.changed_at).toLocaleString()}
+          <span>{item.available ? `${money(item.old_cents)} → ${money(item.new_cents)}` : 'No longer in the complete scan'}</span>
+        </li>)}
+      </ul></>}
+      <button className="text-button" onClick={() => setHistory(null)}>Close history</button>
+    </section>}{preview !== null && <section className="preview"><h2>Demo alert preview · nothing sent</h2><pre>{JSON.stringify(preview, null, 2)}</pre><button onClick={() => setPreview(null)}>Close preview</button></section>}</>}</section>}
       {view === 'diagnostics' && <section className="inner-page"><span className="eyebrow">A CLEAR VIEW BEHIND THE SCENES</span><h1>Honest data.<br /><em>Better journeys.</em></h1><p className="intro">Fixture mode is active. Live providers and external notifications are disabled. Operational diagnostics require an administrator token.</p><div className="diagnostic-summary"><div><span className="status-dot" /><h2>Fixture provider</h2><p>Synthetic schedules and prices. No upstream airline calls.</p></div><div><span className="tag">LIVE DISABLED</span><h2>Provider verification pending</h2><p>Written access permission and real quote validation are required.</p></div></div><form className="admin-form" onSubmit={async e => { e.preventDefault(); setError(''); try { setDiagnostics(await api('/admin/diagnostics', { headers: { Authorization: `Bearer ${adminToken}` } })); setAdminToken(''); } catch (err) { setError((err as Error).message); } }}><label>Administrator token<input type="password" autoComplete="off" value={adminToken} onChange={e => setAdminToken(e.target.value)} required /></label><button type="submit">View protected diagnostics</button></form>{diagnostics !== null && <pre className="diagnostics-output">{JSON.stringify(diagnostics, null, 2)}</pre>}</section>}
     </main><footer><Link className="brand" href="/">fare<span>wander</span>.</Link><p>A little more open to the world.<br /><small>Independent and unaffiliated with Frontier Airlines. Demo only. No tickets sold.</small></p><a href="https://github.com/Frank-Lom/FareWander" target="_blank" rel="noreferrer">Made to be open ↗</a></footer>
   </>;

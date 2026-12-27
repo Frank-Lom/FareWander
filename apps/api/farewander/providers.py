@@ -3,7 +3,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
-from .models import Quote, ReturnStatus, Search, Segment, ZONES
+from .models import Quote, ReturnStatus, Search, Segment, ZONES, alternate_airports
 
 OBSERVED_AT = datetime(2026, 12, 1, tzinfo=UTC)
 
@@ -79,7 +79,11 @@ class FixtureProvider:
                         flights.append(quote("DFW", destination, day, 23, 3, "pass", cents, "overnight"))
                     if destination == "MCO":
                         flights.append(quote("DFW", destination, day, 11, duration, "pass", cents, "unknown", unknown=True))
-                if destination == "LGA" or not ((inbound and day <= query.end_date) or (round_trip and outbound)):
+                nearby = query.alternate_returns and any(
+                    requested("DFW", other) for other in alternate_airports(destination)
+                )
+                if destination == "LGA" or not ((inbound and day <= query.end_date) or
+                                                (round_trip and (outbound or nearby))):
                     continue
                 if destination != "SRQ":
                     flights.append(quote(destination, "DFW", day, 19, duration, "pass", cents, "back",

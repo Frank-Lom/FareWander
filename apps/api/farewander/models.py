@@ -31,6 +31,12 @@ AIRPORTS = [
     ]
 ]
 ZONES = {a.code: a.timezone for a in AIRPORTS}
+REGIONAL_AIRPORTS = (frozenset({"JFK", "LGA", "EWR"}), frozenset({"SRQ", "TPA"}))
+
+
+def alternate_airports(code):
+    return next((group - {code} for group in REGIONAL_AIRPORTS if code in group), frozenset())
+
 
 
 class ReturnStatus(StrEnum):
@@ -80,8 +86,8 @@ class Quote(Model):
     fare_mode: Literal["pass", "paid"]
     capacity: int = Field(ge=0)
     return_status: ReturnStatus = ReturnStatus.ELIGIBLE
-    source: Literal["fixture"] = "fixture"
-    confidence: Literal["demo"] = "demo"
+    source: str = "fixture"
+    confidence: Literal["demo", "verified"] = "demo"
     observed_at: datetime
     currency: Literal["USD"] = "USD"
     conditions: str = "Synthetic example. Not bookable. Bags and seats unknown. Each pass traveler needs a pass."
@@ -105,6 +111,7 @@ class Search(Model):
     start_date: date = date(2027, 1, 15)
     end_date: date = date(2027, 1, 18)
     return_end_date: date | None = None
+    alternate_returns: bool = False
     return_fare: Literal["any", "pass", "paid"] = "any"
     party: int = Field(default=2, ge=1, le=9)
     trip_type: Literal["round_trip", "one_way", "same_day"] = "round_trip"
@@ -164,11 +171,13 @@ class Trip(Model):
     demo: Literal[True] = True
     bookable: Literal[False] = False
     booking_url: None = None
+    alternate_return: bool = False
     baggage_included: None = None
 
 
 class AlertRule(Model):
     enabled: bool = False
+    discord: bool = False
     timezone: str = "America/Chicago"
     quiet_start: int = Field(default=22, ge=0, le=23)
     quiet_end: int = Field(default=8, ge=0, le=23)
@@ -202,3 +211,6 @@ class SearchResponse(Model):
     notice: str
     cache: Literal["hit", "miss"]
     cache_backend: str
+    provider_status: list[dict] = Field(default_factory=list)
+    unavailable_sources: list[str] = Field(default_factory=list)
+    calendar: list[dict] = Field(default_factory=list)

@@ -5,7 +5,7 @@ from datetime import datetime
 from heapq import nsmallest
 from zoneinfo import ZoneInfo
 
-from .models import Quote, ReturnStatus, Search, Trip, ZONES
+from .models import Quote, ReturnStatus, Search, Trip, ZONES, alternate_airports
 
 
 @dataclass(slots=True)
@@ -52,7 +52,8 @@ def eligible_returns(query, outbound, reverse_legs):
         if query.return_fare != "any" and back.quote.fare_mode != query.return_fare:
             continue
         stay = (back.departure - outbound.arrival).total_seconds() / 3600
-        if stay < query.min_stay_hours:
+        transfer_hours = 3 if back.origin != outbound.destination else 0
+        if stay < query.min_stay_hours + transfer_hours:
             continue
         if query.max_stay_hours is not None and stay > query.max_stay_hours:
             continue
@@ -64,7 +65,7 @@ def eligible_returns(query, outbound, reverse_legs):
         yield back, round(stay, 2)
 
 
-def ranked_trips(query: Search, quotes: list[Quote], *, limit=None, known_price_only=False):
+def ranked_trips(query: Search, quotes: list[Quote], *, limit=None, known_price_only=False, calendar=None):
     """Return the best trips and exact count, materializing models only for retained matches."""
     legs = [Leg.from_quote(quote) for quote in quotes if usable(query, quote)]
     routes = defaultdict(list)
@@ -89,7 +90,11 @@ def ranked_trips(query: Search, quotes: list[Quote], *, limit=None, known_price_
             if query.trip_type == "one_way":
                 returns = [(None, None)]
             else:
-                returns = list(eligible_returns(query, out, routes[out.destination, out.origin]))
+                reverse = routes[out.destination, out.origin]
+                if query.alternate_returns and query.trip_type == "round_trip":
+                    reverse = reverse + [leg for airport in sorted(alternate_airports(out.destination))
+                                         for leg in routes[airport, out.origin]]
+                returns = list(eligible_returns(query, out, reverse))
                 if not returns and query.trip_type == "round_trip" and query.return_fare == "any":
                     returns = [(None, None)]
             for back, stay in returns:
@@ -100,6 +105,10 @@ def ranked_trips(query: Search, quotes: list[Quote], *, limit=None, known_price_
                     elif query.trip_type == "one_way":
                         cost = out.total
                 total = cost * query.party if cost is not None else None
+                alternate = back is not None and back.origin != out.destination
+                # Ground transfer costs are unknown and excluded from the flight subtotal.
+                if alternate and (known_price_only or query.max_total_cents is not None):
+                    continue
                 if total is None and (known_price_only or query.max_total_cents is not None):
                     continue
                 if query.max_total_cents is not None and total > query.max_total_cents:
@@ -114,6 +123,18 @@ def ranked_trips(query: Search, quotes: list[Quote], *, limit=None, known_price_
                 ident = hashlib.sha256(raw_id.encode()).hexdigest()[:20]
                 key = (primary, price, out.departure, back.departure if back else out.departure, ident)
                 count += 1
+                if calendar is not None:
+                    day = calendar[departure.date()]
+                    day["matches"] += 1
+                    if back is not None or query.trip_type == "one_way":
+                        mode = "mixed" if back and back.quote.fare_mode != out.quote.fare_mode else out.quote.fare_mode
+                        day["complete"] += 1
+                        if mode == "pass":
+                            day["pass_matches"] += 1
+                        if total is not None and not alternate:
+                            current = day["prices"].get(mode)
+                            if current is None or total < current:
+                                day["prices"][mode] = total
                 yield key, out, back, stay, cost, total
 
     if limit is not None:
@@ -131,6 +152,7 @@ def ranked_trips(query: Search, quotes: list[Quote], *, limit=None, known_price_
             status = back.quote.return_status
         trips.append(Trip(id=key[-1], outbound=out.quote, inbound=back.quote if back else None,
                           party=query.party, fare_mode=mode, return_status=status, stay_hours=stay,
+                          alternate_return=bool(back and back.origin != out.destination),
                           per_person_cents=cost, total_cents=total,
                           outbound_party_cents=out.total * query.party if out.total is not None else None))
     return trips, count

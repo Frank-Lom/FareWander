@@ -244,3 +244,7 @@ document the earlier state. Full (strict) remains a dashboard setting.
 Commands used for this baseline include `uptime`, `vmstat 1 4`, `free -m`,
 `df -B1 /`, production `docker compose ps -a`, and `docker stats --no-stream`.
 Container figures total roughly 232 MiB in Docker's memory accounting.
+
+Round 3 keeps all fare feeds in demo mode. Discord remains disabled unless
+the operator explicitly installs its key and enables the separate worker
+egress override. See [development and notification setup](DEVELOPMENT.md).

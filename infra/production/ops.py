@@ -251,6 +251,10 @@ def compose(release, *args, capture=False):
                "docker", "compose", "--parallel", "1", "--project-name", "farewander-production",
                "--env-file", str(ENV), "-f", str(release / "compose.yaml"),
                "-f", str(release / "compose.production.yaml")]
+    # Explicit opt-in marker owned by the operator; normal deployments keep
+    # the worker on the internal network and do not mount Discord credentials.
+    if (CONFIG / "discord.enabled").is_file():
+        command.extend(["-f", str(release / "compose.discord.yaml")])
     return run(*command, *args, capture=capture)
 
 

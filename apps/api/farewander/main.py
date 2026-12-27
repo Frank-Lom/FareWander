@@ -5,7 +5,7 @@ import os
 import secrets
 import time
 from collections import OrderedDict, deque
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import Lock
 from uuid import uuid4
 
@@ -15,24 +15,30 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import IntegrityError
 
 from .cache import SearchCache
+from .history import history_for
+from .discord import DiscordSettings, cipher, protect, schedule
 from .matching import ranked_trips
 from .models import AIRPORTS, Search, SearchResponse, WishInput
 from .notifications import preview
 from .providers import FixtureProvider
+from .provider_pool import Capabilities, ProviderPool, Source
 from .security import Credentials, password_hash, password_valid, token_hash
-from .storage import AlertEvent, Session, User, Wish, make_database
+from .storage import AlertEvent, DiscordChannel, DiscordJob, FareObservation, Session, User, Wish, make_database
 
 logger = logging.getLogger("farewander")
 
 
 def create_app(database_url=None):
     if os.getenv("FARE_PROVIDER", "fixture") != "fixture":
-        raise RuntimeError("Only the fixture provider is authorized in Round 1")
+        raise RuntimeError("Only the fixture provider is authorized for this deployment")
     app = FastAPI(title="FareWander demo API", version="0.1.0", docs_url="/api/docs", openapi_url="/api/openapi.json", redoc_url=None)
     engine, sessions = make_database(database_url)
     app.state.engine, app.state.sessions = engine, sessions
     app.state.cache = SearchCache(os.getenv("REDIS_URL"))
     app.state.provider = FixtureProvider()
+    app.state.providers = ProviderPool(app.state.cache, [
+        Source(app.state.provider, Capabilities(frozenset({"pass", "paid"}), True, 0, 120, True))
+    ])
     app.state.metrics = {"searches": 0, "errors": 0, "provider_calls": 0, "provider_failures": 0, "last_success": None}
     buckets, rate_lock = OrderedDict(), Lock()
 
@@ -107,7 +113,9 @@ def create_app(database_url=None):
     def ready(db=Depends(db_session)):
         db.execute(text("SELECT 1"))
         # Check schema as well as connectivity.
-        db.scalar(select(func.count(User.id)))
+        db.execute(select(User.id).limit(1))
+        db.execute(select(FareObservation.id).limit(1))
+        db.execute(select(DiscordChannel.user_id).limit(1))
         return {"status": "ready", "mode": "demo"}
 
     @app.get("/api/airports")
@@ -115,23 +123,31 @@ def create_app(database_url=None):
         return {"airports": AIRPORTS, "note": "Example presets only; arbitrary IATA codes accepted. Fixture coverage is limited."}
 
     def search_results(query):
-        key = app.state.cache.key(query)
+        key = app.state.providers.key(query)
         cached = app.state.cache.get(key)
         if cached is not None:
             return {**cached, "cache": "hit", "cache_backend": app.state.cache.mode}
-        try:
-            app.state.metrics["provider_calls"] += 1
-            quotes = app.state.provider.search(query)
-        except Exception:
-            app.state.metrics["provider_failures"] += 1
-            raise HTTPException(503, "Fixture provider unavailable; retry later") from None
-        trips, count = ranked_trips(query, quotes, limit=200)
+        observations, unavailable = app.state.providers.observe(query, demo=True)
+        app.state.metrics["provider_calls"] += sum(not item.cached for item in observations) + len(unavailable)
+        app.state.metrics["provider_failures"] += len(unavailable)
+        if not observations:
+            raise HTTPException(503, "Fixture provider unavailable; retry later")
+        days = {query.start_date + timedelta(days=i): {"matches": 0, "complete": 0,
+                "pass_matches": 0, "prices": {}}
+                for i in range((query.end_date - query.start_date).days + 1)}
+        trips, count = ranked_trips(query, [q for item in observations for q in item.quotes],
+                                    limit=200, calendar=days)
         now = datetime.now(UTC).isoformat()
         result = {"demo": True, "bookable": False, "source": "fixture", "retrieved_at": now,
                   "cache_ttl_seconds": app.state.cache.ttl, "total_matches": count,
                   "truncated": count > len(trips), "trips": [t.model_dump(mode="json") for t in trips],
+                  "calendar": [{"date": day.isoformat(), **data} for day, data in days.items()],
+                  "provider_status": [{"source": item.source, "fetched_at": item.fetched_at,
+                                       "expires_at": item.expires_at} for item in observations],
+                  "unavailable_sources": unavailable,
                   "notice": "DEMO — synthetic examples, not live or bookable fares. Unknown fees are not zero."}
-        app.state.cache.put(key, result)
+        if not unavailable:
+            app.state.cache.put(key, result)
         app.state.metrics["last_success"] = now
         return {**result, "cache": "miss", "cache_backend": app.state.cache.mode}
 
@@ -226,25 +242,80 @@ def create_app(database_url=None):
         trips, _ = ranked_trips(query, app.state.provider.search(query), limit=3)
         return {"demo": True, "delivery": "disabled", "alerts": [preview(t) for t in trips[:3]]}
 
+    @app.get("/api/wishes/{wish_id}/history")
+    def fare_history(wish_id: str, session=Depends(current_user), db=Depends(db_session)):
+        wish = owned(wish_id, session, db)
+        return history_for(db, WishInput.model_validate(wish.payload).search)
+
+    @app.get("/api/discord")
+    def discord_status(session=Depends(current_user), db=Depends(db_session)):
+        channel = db.get(DiscordChannel, session.user_id)
+        return {"enabled": cipher() is not None, "configured": channel is not None,
+                "status": channel.status if channel else None,
+                "cooldown_minutes": channel.cooldown_minutes if channel else 30}
+
+    @app.put("/api/discord", status_code=204)
+    def save_discord(settings: DiscordSettings, session=Depends(current_user), db=Depends(db_session)):
+        if cipher() is None:
+            raise HTTPException(503, "Discord delivery is disabled")
+        channel = db.get(DiscordChannel, session.user_id, with_for_update=True)
+        if settings.webhook is not None:
+            try:
+                encrypted = protect(settings.webhook.get_secret_value())
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+            if channel is None:
+                channel = DiscordChannel(user_id=session.user_id, encrypted_url=encrypted,
+                                         cooldown_minutes=settings.cooldown_minutes)
+                db.add(channel)
+            else:
+                channel.encrypted_url = encrypted
+                channel.status = "ready"
+                db.execute(delete(DiscordJob).where(DiscordJob.user_id == session.user_id,
+                                                     DiscordJob.state == "pending"))
+        if channel is None:
+            raise HTTPException(422, "Enter a Discord webhook URL")
+        channel.cooldown_minutes = settings.cooldown_minutes
+        db.commit()
+
+    @app.delete("/api/discord", status_code=204)
+    def remove_discord(session=Depends(current_user), db=Depends(db_session)):
+        db.execute(delete(DiscordJob).where(DiscordJob.user_id == session.user_id))
+        db.execute(delete(DiscordChannel).where(DiscordChannel.user_id == session.user_id))
+        db.commit()
+
+    @app.post("/api/discord/test", status_code=202)
+    def test_discord(session=Depends(current_user), db=Depends(db_session)):
+        if cipher() is None:
+            raise HTTPException(503, "Discord delivery is disabled")
+        channel = db.get(DiscordChannel, session.user_id, with_for_update=True)
+        if not channel:
+            raise HTTPException(404, "Configure a Discord webhook first")
+        if not schedule(db, channel, datetime.now(UTC), "FareWander DEMO · Discord notification test."):
+            raise HTTPException(429, "Wait at least one minute between test notifications")
+        return {"status": "queued"}
+
     @app.delete("/api/account", status_code=204)
     def delete_account(response: Response, session=Depends(current_user), db=Depends(db_session)):
         wish_ids = select(Wish.id).where(Wish.user_id == session.user_id)
         db.execute(delete(AlertEvent).where(AlertEvent.wish_id.in_(wish_ids)))
         db.execute(delete(Wish).where(Wish.user_id == session.user_id))
         db.execute(delete(Session).where(Session.user_id == session.user_id))
+        db.execute(delete(DiscordJob).where(DiscordJob.user_id == session.user_id))
+        db.execute(delete(DiscordChannel).where(DiscordChannel.user_id == session.user_id))
         db.execute(delete(User).where(User.id == session.user_id))
         db.commit()
         response.delete_cookie("fw_session", path="/api")
 
     @app.get("/api/admin/diagnostics", dependencies=[Depends(admin)])
     def diagnostics(db=Depends(db_session)):
-        return {"provider": app.state.provider.health(), "metrics": app.state.metrics,
+        return {"provider": app.state.provider.health(), "providers": app.state.providers.health(), "metrics": app.state.metrics,
                 "cache": {"backend": app.state.cache.mode, "hits": app.state.cache.hits, "ttl_seconds": app.state.cache.ttl},
                 "database": "connected" if db.scalar(text("SELECT 1")) else "unavailable",
                 "scanning": {"live_enabled": False, "interval_seconds": 1800, "max_wishes_per_run": 30,
-                             "delivery": "demo_outbox_only", "outbox_events": db.scalar(select(func.count(AlertEvent.id)))},
+                             "delivery": "discord_opt_in" if cipher() else "demo_outbox_only", "outbox_events": db.scalar(select(func.count(AlertEvent.id)))},
                 "retention": {"sessions_days": 7, "outbox_days": 30},
-                "limitations": ["No live provider", "No external notification delivery", "Single-worker local rate limits"]}
+                "limitations": ["No live provider", "Single-worker API rate limits"]}
 
     return app
 

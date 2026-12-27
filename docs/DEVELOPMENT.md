@@ -104,3 +104,45 @@ Lockfiles record exact tested versions; update intentionally and rerun all
 checks. Runtime and development Python lockfiles are separate. TestClient
 currently emits an upstream httpx deprecation warning; interoperability is
 covered by integration tests. No airline endpoint is called by any test.
+
+### Round 3 fare history and Discord
+
+Opt a dream trip into demo scanning and run the worker once to populate
+first seen, last seen and changes. The worker shares identical quote scopes
+through Redis and processes at most 30 wishes per run. At most 20,000
+observation states and 40,000 changes are retained. Set `FARE_HISTORY_DAYS`
+to 1–90 days (default 30) in the worker environment. A failed or partial
+provider result never marks a missing fare as unavailable. History is
+visible from the wish that owns the search. It contains synthetic
+observations while fixture mode is enabled.
+
+Discord is disabled in base Compose. For local integration tests, use a
+disposable key and fake transport. To enable real Discord, provision a
+Fernet key file outside the checkout with group read for container GID
+10001. Protect its parent directory and keep the file at mode 0440,
+root-owned, group 10001 on this Linux host. Set `DISCORD_KEY_FILE` to the
+absolute host path in the external Compose environment. Apply
+`compose.discord.yaml` in addition to the base and production overrides.
+It mounts the key read-only to the API and worker, and adds egress only to
+the worker. For the production deployment script, create the root-owned
+`/etc/farewander/discord.enabled` marker after setting the key path. Remove
+the marker and redeploy to disable delivery.
+
+A signed-in user supplies their own webhook through Discord settings.
+The URL is encrypted at rest, omitted from responses and logs, and
+accepted only for HTTPS `discord.com/api/webhooks/…`. Requests do not
+follow redirects or use environment proxies. The worker checks for queued
+tests approximately every 20 seconds when enabled, with one test per minute
+per account. Wish notifications require a separate opt-in and honor local
+quiet hours, price drops, deduplication and channel cooldown. Delivery is
+at-most-once per queued event. A timeout can be ambiguous and is reported
+as failed without automatic retries. A webhook test sends a real labeled
+demo message when enabled, so use a channel you control. Keep the encryption
+key with your existing recovery plan. Replacing it without reencryption
+requires users to re-save webhooks.
+
+The calendar compares known party flight subtotals within the bounded
+date window. Alternate returns are opt-in for known airport groups and
+require three hours of additional transfer time. Ground costs are unknown,
+so those itineraries are excluded from budget-constrained searches and
+automated price alerts.

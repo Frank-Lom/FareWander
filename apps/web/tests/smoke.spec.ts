@@ -69,3 +69,16 @@ test('reverse search and paid return comparison', async ({ page }) => {
   await expect(page.locator('.trip-card').first().locator('h3')).toContainText('DFW');
   await expect(page.locator('.trip-card').first()).not.toContainText('RETURN · UNAVAILABLE');
 });
+
+test('calendar compares fixture prices and preserves the flexible return horizon', async ({ page }) => {
+  await page.goto('/discover');
+  const calendar = page.getByRole('region', { name: 'Compare departure dates' });
+  await expect(calendar.locator('button').first()).toContainText('demo GoWild');
+  await expect(calendar.locator('button').first()).toContainText('Paid');
+  const day = calendar.locator('.calendar-day').first();
+  await day.click();
+  await expect(day).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.trip-card').first()).toBeVisible();
+  await calendar.getByRole('button', { name: 'Show all dates' }).click();
+  await expect(day).toHaveAttribute('aria-pressed', 'false');
+});
