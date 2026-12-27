@@ -6,6 +6,10 @@ services:
       private: {}
       edge:
         ipv4_address: 172.30.247.2
+  worker:
+    image: farewander-production-api
+    build: !reset null
+    profiles: !reset []
 networks:
   private:
     driver_opts:

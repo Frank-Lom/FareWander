@@ -248,7 +248,7 @@ def compose(release, *args, capture=False):
     # Use a clean environment for interpolation. Inherited DB secrets, Docker
     # contexts and Compose overrides must not silently change the deployment.
     command = ["/usr/bin/env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "DOCKER_HOST=unix:///var/run/docker.sock",
-               "docker", "compose", "--project-name", "farewander-production",
+               "docker", "compose", "--parallel", "1", "--project-name", "farewander-production",
                "--env-file", str(ENV), "-f", str(release / "compose.yaml"),
                "-f", str(release / "compose.production.yaml")]
     return run(*command, *args, capture=capture)

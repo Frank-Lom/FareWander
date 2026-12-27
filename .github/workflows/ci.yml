@@ -84,6 +84,9 @@ jobs:
           assert all(not s.get("ports") and not s.get("network_mode") for s in config["services"].values())
           assert config["services"]["web"]["networks"]["edge"]["ipv4_address"] == "172.30.247.2"
           assert config["networks"]["private"]["internal"]
+          worker = config["services"]["worker"]
+          assert worker["image"] == "farewander-production-api"
+          assert not worker.get("profiles") and not worker.get("build")
           '
       - run: docker compose config --quiet && docker compose build && docker compose up -d --wait
       - run: python scripts/compose-smoke.py && python scripts/check-deployment.py

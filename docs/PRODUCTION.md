@@ -105,7 +105,11 @@ It probes the private frontend before opening the Nginx listener and verifies
 origin HTTPS using the Origin CA roots. Nginx has automatic restart on
 failure, dedicated log rotation and a configuration test before every reload.
 The Compose service health checks, restart policies, bounded JSON logs and
-persistent PostgreSQL volume apply in production. Redis is disposable.
+persistent PostgreSQL volume apply in production. Redis is disposable. The production override runs
+the fixture worker using the already-built API image. Deployment builds and
+starts services serially on the VPS. Check worker health by confirming that
+its container is running and it logs a successful `fixture_scan`; no external
+notifications are sent by this worker.
 Container health state is monitored separately from restart-on-process-exit.
 
 After activation, verify the Cloudflare edge from a separate network:
