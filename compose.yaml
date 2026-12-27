@@ -97,6 +97,8 @@ services:
   worker:
     <<: *api
     command: [python, -m, farewander.worker]
+    environment:
+      FARE_HISTORY_DAYS: ${FARE_HISTORY_DAYS:-30}
     profiles: [worker]
     depends_on:
       migrate: {condition: service_completed_successfully}
