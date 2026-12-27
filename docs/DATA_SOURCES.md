@@ -54,3 +54,46 @@ an eligible fare is not reserving or confirming a booking.
 No legal opinion or claim of permission is made here. Documentation can change;
 recheck source and contract at integration time. Commercial pricing was not
 assumed or committed. Fixture observation time is distinct from retrieval time.
+
+## Round 3 recheck · 2026-12-27
+
+**GoWild priority: request authorized access directly from Frontier.** Its
+[SEC filing](https://www.sec.gov/Archives/edgar/data/1670076/000167007626000020/fron-20251231.htm)
+confirms commercial distribution via direct APIs and GDS. Its
+[agency portal](https://www.flyfrontier.com/travel-agents/) names Travelport and
+Amadeus and provides an agency contact path. Neither public source documents
+a GoWild inventory API or grants search/display rights to FareWander. The
+[GoWild FAQ](https://faq.flyfrontier.com/help/gowild-all-you-can-fly-pass-ff07350)
+requires valid pass entitlement for each traveler when combining fare types
+by direction. Ask distribution for a pass-specific two-adult shopping
+interface, permitted unattended use, entitlement flow without sharing personal
+credentials, availability completeness, price/mandatory charges, permitted
+advertising and quotas. Commercial costs are unknown. No agreement was made.
+
+**Paid-fare priority: Duffel/Travelport, subject to written terms.**
+[Duffel documents Frontier via Travelport](https://duffel.com/flights/airlines/frontier-airlines).
+Its [pricing](https://duffel.com/pricing) and [agreement](https://duffel.com/services-agreement)
+describe booking economics and excess-search terms. A discovery/alert product
+that never creates Duffel orders needs explicit approval for its request
+mix, display, deeplinks, cache/history retention and cost ceiling before
+activation. Ask for a redacted two-adult offer with per-party taxes, expiry,
+fare conditions and verified seats. Travelport or direct NDC are alternative
+commercial negotiations. No GoWild or award coverage is inferred. Amadeus
+Enterprise/GDS participation does not change the documented low-cost
+limitations of [Self-Service](https://admin.developers.amadeus.com/self-service/apis-docs/guides/developer-guides/faq/).
+FlightAware is still a potential schedule-only enrichment source.
+
+| Reference revisited | Current viability and cost/authorization |
+|---|---|
+| [gowild-search PR #1](https://github.com/nathan815/gowild-search/pull/1) | Browser-based proof of concept with stored GoWild snapshots and alerts. No licensed feed or published usage price found. Browser upkeep and upstream interface changes make this unsuitable even aside from missing permission. No code executed. |
+| [flights](https://github.com/ericchansen/flights) | Cash and miles models remain useful contract examples. The MIT code license gives no rights to upstream data. The public README describes unofficial extraction, no licensed shopping agreement or production tariff. |
+| [FrontierWildWatch](https://github.com/sallywhite-git/FrontierWildWatch) | Useful scoped scan and alert lifecycle. Its claimed private-client access is excluded. No documented sanctioned credentials or costs. |
+| [GWsearch issues](https://github.com/fly-metothemoon/GWsearch/issues/9) | Reported 403s and interface breakage make the historical scanner unsuitable. No licensed access found. |
+| [The 1491 Club](https://the1491club.com/r/wild) | Public product material separates schedule discovery and paid availability. Its published First Class offer showed $9.95/month after an introductory charge, subject to change and fair use. Personal subscription does not establish automation, resale or redistribution rights. Ask for a commercial agreement and written chain-of-rights if exploring licensing. |
+| [How To GoWild](https://www.howtogowild.com/) | Public education, timeline, pricing and availability tools remain useful UX evidence. No public authorized quote feed, resale license or partner API cost found. Keep as a guide reference. |
+
+A viable next business step is written confirmation from Frontier and a
+paid-fare vendor in parallel. Verify real redacted payloads and obtain
+separate scopes for search, display, alerts and retention before enabling
+either. No authenticated provider calls, purchases, tests against private
+endpoints, or supplier outreach were performed in this round.

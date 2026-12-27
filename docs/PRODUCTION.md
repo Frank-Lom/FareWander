@@ -213,18 +213,17 @@ are light-traffic snapshots. The probes did not rebuild or restart services.
 |---|---|
 | Apex DNS and HTTPS readiness | Cloudflare A and AAAA answers. `curl -4` and `curl -6` both returned HTTP 200 with `{"status":"ready","mode":"demo"}`. |
 | Apex HTTP redirect | Cloudflare returned 301 to the HTTPS apex and preserved the path and encoded query. |
-| Public www DNS | Pending. Both assigned Cloudflare authoritative servers, `hunts.ns.cloudflare.com` and `wanda.ns.cloudflare.com`, returned authoritative NXDOMAIN for www A, AAAA and CNAME. Cloudflare and Google recursive lookups also returned NXDOMAIN. |
+| Public www DNS (initial check) | Both assigned Cloudflare authoritative servers, `hunts.ns.cloudflare.com` and `wanda.ns.cloudflare.com`, returned authoritative NXDOMAIN for www A, AAAA and CNAME. Cloudflare and Google recursive lookups also returned NXDOMAIN. |
 | www redirects with an explicit Cloudflare edge IP | On both address families, HTTP www returned 301 to HTTPS www, then HTTPS www returned 301 to the HTTPS apex. The full chain ended at readiness HTTP 200 with the path and encoded query intact. These probes overrode DNS locally and do not imply that public www resolves. |
 | www redirect directly at Nginx | Local TLS verified against Cloudflare Origin CA. Nginx returned 308 to the HTTPS apex with the original path and query. Cloudflare currently issues its own redirect at the edge. |
 | Origin ingress | No TCP or UDP 80 listener. Nginx listens on TCP 443 for IPv4 and IPv6. The active firewall allows Cloudflare source ranges only for new non-loopback TCP 443 traffic. Direct tests from a temporary network namespace confirmed that non-Cloudflare IPv4 and IPv6 sources could reach SSH and were blocked on ports 80 and 443. No production container publishes host ports. |
 | Production health | Nginx, Docker and the firewall are active. Web, API, PostgreSQL and Redis reported healthy. Migration exited successfully. The worker was running with a successful fixture scan and zero external sends. The Cloudflare range timer was active. |
 
-For the outstanding DNS check, confirm the proxied `www` CNAME targeting
-`farewander.net` is saved in the zone delegated to the two nameservers above.
-Query both authorities before retrying through recursive DNS. Once the
-authorities answer, a cached negative response may persist for up to the
-zone's negative TTL, observed here as 1800 seconds. Full (strict) is a
-dashboard setting and remains a separate dashboard verification.
+**DNS issue closed.** The owner confirmed that both assigned Cloudflare
+authoritative nameservers now resolve the proxied www record. Public HTTP
+redirects to HTTPS, HTTPS www redirects to the apex with the path and query
+preserved, and the final response is HTTP 200. The initial probes above
+document the earlier state. Full (strict) remains a dashboard setting.
 
 | Host metric | Baseline |
 |---|---:|
