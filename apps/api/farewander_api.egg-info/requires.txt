@@ -1,0 +1,12 @@
+fastapi
+uvicorn
+sqlalchemy
+alembic
+psycopg[binary]
+redis
+
+[dev]
+pytest
+httpx
+ruff
+pip-audit

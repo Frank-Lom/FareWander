@@ -1,0 +1,105 @@
+name: farewander
+x-api: &api
+  build: ./apps/api
+  environment: &api-env
+    DATABASE_URL: postgresql+psycopg://farewander:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/farewander
+    REDIS_URL: redis://redis:6379/0
+    ADMIN_TOKEN: ${ADMIN_TOKEN:?Set ADMIN_TOKEN in .env}
+    FARE_PROVIDER: ${FARE_PROVIDER:-fixture}
+    PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://127.0.0.1:3180}
+    COOKIE_SECURE: ${COOKIE_SECURE:-false}
+  networks: [private]
+  init: true
+  read_only: true
+  tmpfs: [/tmp:size=32m,mode=1777]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  mem_limit: 256m
+  logging: &logs
+    driver: json-file
+    options: {max-size: 5m, max-file: '3'}
+services:
+  postgres:
+    image: postgres:17-bookworm
+    environment:
+      POSTGRES_USER: farewander
+      POSTGRES_DB: farewander
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes: [postgres_data:/var/lib/postgresql/data]
+    networks: [private]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U farewander -d farewander']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: 192m
+    logging: *logs
+    restart: unless-stopped
+  redis:
+    image: redis:7-bookworm
+    command: [redis-server, --save, '', --appendonly, 'no', --maxmemory, 48mb, --maxmemory-policy, allkeys-lru]
+    user: redis
+    networks: [private]
+    read_only: true
+    tmpfs: [/data:size=8m]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: 80m
+    logging: *logs
+    restart: unless-stopped
+  migrate:
+    <<: *api
+    command: [alembic, upgrade, head]
+    depends_on:
+      postgres: {condition: service_healthy}
+    restart: 'no'
+  api:
+    <<: *api
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8180/api/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+  web:
+    build: ./apps/web
+    environment:
+      NEXT_TELEMETRY_DISABLED: '1'
+    ports: ['127.0.0.1:3180:3180']
+    networks: [private]
+    depends_on:
+      api: {condition: service_healthy}
+    init: true
+    read_only: true
+    tmpfs: [/tmp:size=16m]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3180/api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    mem_limit: 256m
+    logging: *logs
+    restart: unless-stopped
+  worker:
+    <<: *api
+    command: [python, -m, farewander.worker]
+    profiles: [worker]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    restart: unless-stopped
+volumes:
+  postgres_data:
+networks:
+  private:
+    internal: true

@@ -1,0 +1,51 @@
+import { test, expect } from '@playwright/test';
+import AxeBuilder from '@axe-core/playwright';
+
+test('demo discovery, detail, budget, empty state and accessibility', async ({ page }, info) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: 'Find your next somewhere.' })).toBeVisible();
+  await expect(page.locator('.trip-card').first()).toBeVisible();
+  await expect(page.locator('.results-notice')).toContainText('synthetic demo data');
+  await expect(page.locator('.price').first()).toHaveText('$59.60');
+  await page.locator('.trip-card').first().getByText('View trip & price details').click();
+  await expect(page.locator('.trip-card').first()).toContainText('No booking is available');
+  const axe = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
+  expect(axe.violations).toEqual([]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBeTruthy();
+  await page.screenshot({ path: `test-results/discovery-${info.project.name}.png`, fullPage: true });
+  await page.getByLabel('Party budget (USD)').fill('1');
+  await page.getByRole('button', { name: 'Find a little adventure' }).click();
+  await expect(page.getByRole('heading', { name: 'No fixture matches this time.' })).toBeVisible();
+  await page.getByRole('button', { name: 'Reset to demo search' }).click();
+  await expect(page.locator('.trip-card').first()).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('account, saved dream trips and protected diagnostics', async ({ page }) => {
+  await page.goto('/wishes');
+  await page.getByRole('button', { name: 'Sign in / create account' }).click();
+  await page.getByRole('button', { name: 'Create an account instead' }).click();
+  await page.getByLabel('Username', { exact: true }).fill(`test_${Date.now()}`);
+  await page.getByLabel('Password · at least 12 characters').fill('long-browser-test-password');
+  await page.getByRole('button', { name: 'Create account', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'New wish & demo alert preferences' })).toBeVisible();
+  await page.getByLabel('Wish name', { exact: true }).fill('Desert daydream');
+  await page.getByRole('button', { name: 'Save demo wish' }).click();
+  await expect(page.getByRole('heading', { name: 'Desert daydream' })).toBeVisible();
+  await page.getByRole('button', { name: 'Preview demo alerts' }).click();
+  await expect(page.getByRole('heading', { name: 'Demo alert preview · nothing sent' })).toBeVisible();
+  await page.getByRole('button', { name: 'Remove', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Desert daydream' })).toHaveCount(0);
+  await page.getByRole('link', { name: 'Diagnostics', exact: true }).click();
+  await page.getByLabel('Administrator token').fill('invalid');
+  await page.getByRole('button', { name: 'View protected diagnostics' }).click();
+  await expect(page.locator('.message[role=alert]')).toContainText('Admin authentication required');
+});
+
+test('API failure exposes an actionable error', async ({ page }) => {
+  await page.route('**/api/search', route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ detail: 'Fixture provider unavailable; retry later' }) }));
+  await page.goto('/discover');
+  await expect(page.locator('.message[role=alert]')).toContainText('Fixture provider unavailable');
+});

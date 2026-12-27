@@ -17,3 +17,10 @@ coverage/
 .vscode/
 data/
 backups/
+*.db
+*.db-*
+*.tsbuildinfo
+test-results/
+playwright-report/
+.tools/
+.docker-data/
