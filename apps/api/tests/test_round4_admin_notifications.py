@@ -87,11 +87,12 @@ def test_admin_dashboard_roles_schedule_scan_and_maintenance(client):
         "maintenance": False, "calendar_enabled": False,
     })
     assert hidden_calendar.status_code == 200
-    assert client.post("/api/search", json={"destinations": ["LAS"]}).json()["calendar"] == []
+    uncached_query = {"destinations": ["LAS"], "start_date": "2027-02-01", "end_date": "2027-02-02"}
+    assert client.post("/api/search", json=uncached_query).json()["calendar"] == []
     assert client.put("/api/admin/flags", headers=admin_headers(), json={
         "maintenance": False, "calendar_enabled": True,
     }).status_code == 200
-    assert client.post("/api/search", json={"destinations": ["LAS"]}).json()["calendar"]
+    assert client.post("/api/search", json=uncached_query).json()["calendar"]
 
 
 def test_private_worker_consumes_admin_scan_request_and_records_health(client):

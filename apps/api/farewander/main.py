@@ -190,8 +190,7 @@ def create_app(database_url=None):
         result = {"demo": True, "bookable": False, "source": "fixture", "retrieved_at": now,
                   "cache_ttl_seconds": app.state.cache.ttl, "total_matches": count,
                   "truncated": count > len(trips), "trips": [t.model_dump(mode="json") for t in trips],
-                  "calendar": ([{"date": day.isoformat(), **data} for day, data in days.items()]
-                               if app.state.flags.get("calendar_enabled", True) else []),
+                  "calendar": [{"date": day.isoformat(), **data} for day, data in days.items()],
                   "provider_status": [{"source": item.source, "fetched_at": item.fetched_at,
                                        "expires_at": item.expires_at} for item in observations],
                   "unavailable_sources": unavailable,
@@ -199,7 +198,9 @@ def create_app(database_url=None):
         if not unavailable:
             app.state.cache.put(key, result)
         app.state.metrics["last_success"] = now
-        return {**result, "cache": "miss", "cache_backend": app.state.cache.mode}
+        return {**result,
+                "calendar": result["calendar"] if app.state.flags.get("calendar_enabled", True) else [],
+                "cache": "miss", "cache_backend": app.state.cache.mode}
 
     @app.post("/api/search", response_model=SearchResponse)
     def search(query: Search):
