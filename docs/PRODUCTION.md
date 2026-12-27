@@ -203,3 +203,45 @@ sudo docker compose --project-name farewander-production \
 
 Production still uses fixtures. A live fare provider requires a separate data
 authorization and validation process.
+
+## Production verification and resource baseline
+
+Recorded on 2026-12-27 at 04:31 UTC on the active fixture deployment. These
+are light-traffic snapshots. The probes did not rebuild or restart services.
+
+| Check | Verified result |
+|---|---|
+| Apex DNS and HTTPS readiness | Cloudflare A and AAAA answers. `curl -4` and `curl -6` both returned HTTP 200 with `{"status":"ready","mode":"demo"}`. |
+| Apex HTTP redirect | Cloudflare returned 301 to the HTTPS apex and preserved the path and encoded query. |
+| Public www DNS | Pending. Both assigned Cloudflare authoritative servers, `hunts.ns.cloudflare.com` and `wanda.ns.cloudflare.com`, returned authoritative NXDOMAIN for www A, AAAA and CNAME. Cloudflare and Google recursive lookups also returned NXDOMAIN. |
+| www redirects with an explicit Cloudflare edge IP | On both address families, HTTP www returned 301 to HTTPS www, then HTTPS www returned 301 to the HTTPS apex. The full chain ended at readiness HTTP 200 with the path and encoded query intact. These probes overrode DNS locally and do not imply that public www resolves. |
+| www redirect directly at Nginx | Local TLS verified against Cloudflare Origin CA. Nginx returned 308 to the HTTPS apex with the original path and query. Cloudflare currently issues its own redirect at the edge. |
+| Origin ingress | No TCP or UDP 80 listener. Nginx listens on TCP 443 for IPv4 and IPv6. The active firewall allows Cloudflare source ranges only for new non-loopback TCP 443 traffic. Direct tests from a temporary network namespace confirmed that non-Cloudflare IPv4 and IPv6 sources could reach SSH and were blocked on ports 80 and 443. No production container publishes host ports. |
+| Production health | Nginx, Docker and the firewall are active. Web, API, PostgreSQL and Redis reported healthy. Migration exited successfully. The worker was running with a successful fixture scan and zero external sends. The Cloudflare range timer was active. |
+
+For the outstanding DNS check, confirm the proxied `www` CNAME targeting
+`farewander.net` is saved in the zone delegated to the two nameservers above.
+Query both authorities before retrying through recursive DNS. Once the
+authorities answer, a cached negative response may persist for up to the
+zone's negative TTL, observed here as 1800 seconds. Full (strict) is a
+dashboard setting and remains a separate dashboard verification.
+
+| Host metric | Baseline |
+|---|---:|
+| CPU | 2 vCPUs, load averages 0.13 / 0.22 / 0.12 (1 / 5 / 15 min) |
+| CPU sampling | 63–92% idle across three one-second samples during checks |
+| RAM | 1,973 MiB total, 1,480 MiB used, 493 MiB available |
+| Swap | 0 MiB |
+| Root disk | 24.56 GiB total, 7.43 GiB used, 15.87 GiB available, 32% used |
+
+| Container | CPU | Memory / limit |
+|---|---:|---:|
+| Web | 0.01% | 44.40 / 256 MiB |
+| API | 0.22% | 80.68 / 256 MiB |
+| PostgreSQL | 0.00% | 45.02 / 192 MiB |
+| Redis | 0.48% | 10.58 / 80 MiB |
+| Worker | 0.01% | 51.23 / 256 MiB |
+
+Commands used for this baseline include `uptime`, `vmstat 1 4`, `free -m`,
+`df -B1 /`, production `docker compose ps -a`, and `docker stats --no-stream`.
+Container figures total roughly 232 MiB in Docker's memory accounting.
