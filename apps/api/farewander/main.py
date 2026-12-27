@@ -511,6 +511,8 @@ def create_app(database_url=None):
         counts = {"users": db.scalar(select(func.count(User.id))),
                   "active_users": db.scalar(select(func.count(User.id)).where(User.active.is_(True))),
                   "wishes": db.scalar(select(func.count(Wish.id))),
+                  "scan_queued": db.scalar(select(func.count(ScanRun.id)).where(ScanRun.status == "queued")),
+                  "scan_running": db.scalar(select(func.count(ScanRun.id)).where(ScanRun.status == "running")),
                   "observations": db.scalar(select(func.count(FareObservation.id))),
                   "changes": db.scalar(select(func.count(FareChange.id))),
                   "discord_pending": db.scalar(select(func.count(DiscordJob.id)).where(DiscordJob.state == "pending")),
