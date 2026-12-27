@@ -1,11 +1,9 @@
 # Operations and deployment
 
-Round 1 is for local review. No public service is authorized. Preserve existing
-SSH, fail2ban, firewall, ports, reverse proxy and workloads. Check listeners,
-RAM/disk and existing containers before each deploy. Compose app memory caps
-total about 800 MiB (plus 256 MiB for optional worker); builds and Chromium
-need extra memory. On this 2 GB VPS run builds/tests sequentially and keep the
-worker off unless needed. There is no always-on service after validation.
+The FareWander origin is `farewander.net`. Follow [Production origin](PRODUCTION.md)
+for Cloudflare, Nginx, the ingress firewall, certificate installation, activation
+and rollback. The native development stack remains available for local review.
+On the 2 GB VPS, build sequentially and leave the optional worker off unless needed.
 
 ## Secrets and trust boundaries
 
@@ -42,21 +40,13 @@ and preview-only outbox work, pending an encrypted secret store, transport,
 explicit opt-in and permission to send. Flight results cannot be booked and
 include no booking URL. Airline information links are informational only.
 
-## Future public HTTPS activation (requires owner authorization)
+## Production ingress
 
-Obtain a domain and explicit authorization first. Require Docker Engine 28+
-for its localhost port-isolation fixes; the isolated validation daemon on this
-VPS has IP forwarding disabled and is not a public deployment. Review OS security updates,
-supplier rights, backups, memory headroom and abuse testing. Use an approved
-reverse proxy to terminate TLS and proxy to 127.0.0.1:3180; set PUBLIC_ORIGIN
-to the exact HTTPS origin and COOKIE_SECURE=true. Retain the loopback bind;
-never publish PostgreSQL, Redis or the API. Add HSTS only after valid HTTPS
-works and the domain policy is confirmed. Next's CSP currently allows inline
-scripts/styles for generated pages; nonce hardening is a future improvement.
-Implement trusted-proxy IP extraction and shared distributed rate limits
-before public multi-user use. Current limits are per worker and ignore
-untrusted forwarded headers, so a web proxy shares a single conservative IP
-budget. API is a single worker. No tracking/analytics is installed.
+Production uses a dedicated Nginx service on TCP 443. The production Compose
+override removes every host port and connects Nginx to the frontend over a
+private bridge. See [Production origin](PRODUCTION.md) for the topology and
+activation commands. For production backups and rollback, use the exact
+project name, override file and external environment file documented there.
 
 ## Backup and restore
 

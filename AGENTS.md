@@ -35,3 +35,12 @@ You are implementing a production-minded, open-source flight discovery service i
 
 ## Output of first implementation round
 A functional locally testable application with fixture provider; initial responsive design; documented architecture and source limitations; Docker Compose and deployment guide; clean tests and a concise report. Do not equate demo data with live Frontier inventory.
+
+## Production ingress
+- Preserve the topology and operational constraints in [docs/PRODUCTION.md](docs/PRODUCTION.md).
+- Keep farewander.net behind Cloudflare Full (strict) with an Origin CA certificate.
+  Nginx serves only TCP 443. Cloudflare handles HTTP redirects. Preserve the
+  official Cloudflare ingress allowlist and real-IP trust for IPv4 and IPv6.
+- Keep production Compose free of published ports. Preserve SSH and established
+  traffic during firewall updates, validate Nginx before reload, and keep origin
+  keys and production secrets under root-only paths outside Git.

@@ -71,3 +71,6 @@ Use Python 3.12+, Node 22.12+, and Docker Compose v2 for the full stack.
 The default website binds only to `127.0.0.1:3180`; no public deployment is
 configured. See the development guide for native SQLite mode or the PostgreSQL/
 Redis Compose stack. MIT licensed; independent of Frontier Airlines.
+
+Production uses a Cloudflare-only HTTPS origin on `farewander.net` with Nginx
+and private container networking. See the [production origin runbook](docs/PRODUCTION.md).

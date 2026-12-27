@@ -1,0 +1,195 @@
+# Production origin for farewander.net
+
+Cloudflare proxies the apex and www records to this VPS. Cloudflare redirects
+HTTP at the edge and connects to Nginx on TCP 443 with Full (strict). Nginx
+redirects www to the apex with 308 and preserves the path and query. The
+wildcard SAN covers future first-level hostnames. Nginx currently serves only
+the apex and www.
+
+```mermaid
+flowchart LR
+    Visitor -->|HTTPS| CF[Cloudflare]
+    CF -->|TLS 443 · Full strict| NG[Host Nginx]
+    NG -->|Private Docker bridge| Web[Next.js]
+    Web -->|Internal Docker network| API[FastAPI]
+    API --> DB[PostgreSQL volume]
+    API --> Cache[Redis]
+```
+
+Production uses project `farewander-production` and
+`compose.production.yaml` in addition to `compose.yaml`. All services have
+zero published Docker ports. Host Nginx connects to `172.30.247.2:3180` on
+`fw-prod-edge`. PostgreSQL, Redis, API, migration and worker use
+`fw-prod-private`. Check that `172.30.247.0/28` is free before deploying.
+If it conflicts, update the subnet and frontend IP in Compose, Nginx and
+`BRIDGE_ADDRESS` in the operations script together.
+
+## Certificate and external settings
+
+In Cloudflare SSL/TLS → Origin Server, create an Origin CA certificate with
+SANs `farewander.net` and `*.farewander.net`. Save the PEM certificate and
+private key separately. Transfer both over SSH to a root-only directory
+outside the checkout, for example `/root/farewander-origin-incoming/`.
+Set the directory to 0700 and the key to 0600 before running:
+
+```sh
+cd /srv/farewander
+sudo infra/production/ops.py certificate \
+  /root/farewander-origin-incoming/origin.pem \
+  /root/farewander-origin-incoming/origin.key
+```
+
+Nginx reads **`/etc/farewander/tls/current/origin.pem`** and
+**`/etc/farewander/tls/current/origin.key`**. The installer validates both SANs,
+validity and signature against Cloudflare Origin CA roots, and the key match.
+It installs a versioned pair with root-only permissions and switches the
+active directory atomically. If Nginx is running, it tests the configuration
+before reload and restores the previous pair on failure. Record the expiry
+and renew before it expires. Keep any retained previous keys root-only.
+
+In the Cloudflare dashboard:
+
+1. Set proxied DNS records for the apex and www pointing to this origin. Add
+   IPv6 origin records only when the origin IPv6 path has been verified.
+2. Enable **Always Use HTTPS** at the edge and set SSL/TLS to **Full (strict)**.
+   Verify any hostname rules also select Full (strict).
+3. Add a Cache Rule to bypass caching for hostnames `farewander.net` and
+   `www.farewander.net`. Place it so no matching cache override can win.
+   Nginx also emits `private, no-store` and `Cloudflare-CDN-Cache-Control:
+   no-store` across the site, including authenticated pages and all API
+   responses. Revisit static caching separately if needed.
+4. Enable WebSockets if disabled. For SSE, send periodic heartbeats within
+   the edge and origin idle timeouts and test streaming through Cloudflare.
+
+Cloudflare references: [Origin CA](https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/),
+[Full (strict)](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/),
+[Always Use HTTPS](https://developers.cloudflare.com/ssl/edge-certificates/additional-options/always-use-https/).
+
+## Host setup and activation
+
+Run the audit again immediately before activation and keep the active SSH
+session open. The VPS was audited with SSH on TCP 22, remote development
+listeners on loopback, no web/container services and an empty nftables
+ruleset. Existing firewall managers, routes or listeners require review
+before deployment. Preserve provider-side SSH access and established sessions.
+
+Install Nginx, nftables, OpenSSL, curl, Python 3, logrotate and a supported
+Docker Engine with Compose v2.24.4 or later. On fresh Debian, mask the stock
+`nginx.service` before installing the Nginx package so its default port 80
+site cannot start. FareWander uses its own `farewander-nginx.service`. Enable
+Docker at boot for container restart policies. Leave existing firewall
+services as configured and avoid a global nftables reload that flushes
+independent tables. Review the audit and Docker configuration before changing
+any host rules or enabling forwarding. The production setup requires Linux
+bridge networking and the normal Docker firewall backend.
+
+```sh
+cd /srv/farewander
+sudo infra/production/ops.py audit
+sudo infra/production/ops.py prepare
+sudo infra/production/ops.py deploy /srv/farewander
+```
+
+`prepare` stages configuration and creates `/etc/farewander/production.env`
+with independently generated secrets on first run. It leaves listeners and
+firewall unchanged. Directory permissions are 0700 and secrets are 0600,
+owned by root. Preserve that environment across redeploys and secret rotation.
+Docker administrators can inspect container environments. Never paste
+resolved Compose config or keys into logs, a chat, or Git.
+
+`deploy` requires the installed certificate, audits existing listeners and
+rules, validates zero published ports and HTTPS cookie/origin settings, then
+runs `nginx -t`. It builds images, installs the independent firewall service
+and range refresh timer, starts Compose with migrations and waits for health.
+It probes the private frontend before opening the Nginx listener and verifies
+origin HTTPS using the Origin CA roots. Nginx has automatic restart on
+failure, dedicated log rotation and a configuration test before every reload.
+The Compose service health checks, restart policies, bounded JSON logs and
+persistent PostgreSQL volume apply in production. Redis is disposable.
+Container health state is monitored separately from restart-on-process-exit.
+
+After activation, verify the Cloudflare edge from a separate network:
+
+```sh
+curl -fsS https://farewander.net/api/ready
+curl -sSI 'https://www.farewander.net/a?b=1'
+curl -sSI http://farewander.net/
+```
+
+Expect readiness JSON, a 308 to the exact apex URL, and an edge HTTPS
+redirect. Verify Full (strict) in the dashboard, check the API response
+contains `private, no-store`, and test that direct non-Cloudflare TCP 443
+times out for each configured origin IP. Confirm TCP 80 has no host listener
+and SSH remains reachable. Secure cookies apply to the apex.
+
+## Firewall and Cloudflare range updates
+
+The dedicated `inet farewander` table filters new traffic to host TCP 443
+for official Cloudflare IPv4 and IPv6 ranges. It blocks non-loopback TCP 80
+and UDP 80/443, preserves established/related connections, and leaves SSH
+and unrelated ports to existing policy. A forward hook priority of -10
+drops new cross-interface traffic to FareWander bridges before Docker's
+usual filter rules can accept it. Host Nginx can still reach the frontend.
+Keep zero published ports in the production override to avoid either Docker
+DNAT or a userland proxy creating a new ingress path.
+
+Nginx restores visitor IP from `CF-Connecting-IP` only for the same official
+ranges. It replaces forwarded client IP headers, omits queries from access
+logs, limits requests and connections per restored IP, and sets body and idle
+timeouts. HTTP/1.1 upgrade and unbuffered proxy responses support WebSocket
+and SSE. Compression is limited to static content types. The API's existing
+process-level rate limit remains a shared conservative cap behind the proxy.
+
+`farewander-ranges.timer` runs daily with jitter. The updater downloads the
+official API and separate published lists over HTTPS and requires agreement
+for both families. It rejects malformed, duplicate, overlapping, unusually
+broad or unexpectedly sized lists. It checks the rendered nftables batch and
+replaces only the owned table in one transaction. Nginx validation precedes
+reload and failure restores the previous trust and firewall rules. Fetch or
+validation failure before apply leaves current rules active. Use
+`journalctl -u farewander-ranges.service` to investigate failures. Start the
+refresh manually with `systemctl start farewander-ranges.service`.
+
+References: [Cloudflare IP ranges](https://www.cloudflare.com/ips/),
+[Docker port publishing](https://docs.docker.com/engine/network/port-publishing/),
+[Nginx real IP module](https://nginx.org/en/docs/http/ngx_http_realip_module.html).
+
+## Authenticated Origin Pulls
+
+AOP is staged through `/etc/farewander/aop.conf`. Configure zone or
+hostname AOP on Cloudflare for both names first. Install the dedicated
+client CA or trust material at `/etc/farewander/tls/aop-client-ca.pem`.
+Use a CA restricted to this zone, or pin the intended client certificate
+per Cloudflare guidance. The shared global AOP certificate authenticates
+the Cloudflare network and is shared across zones. Copy the supplied
+`aop.example.conf` to `aop.conf` after saving the prior configuration.
+Run `nginx -t -c /etc/farewander/nginx.conf` before
+`systemctl reload farewander-nginx.service`. Verify through Cloudflare and
+confirm a direct TLS client without a client certificate is rejected.
+Restore the previous include and validate/reload if the edge check fails.
+[Cloudflare AOP documentation](https://developers.cloudflare.com/ssl/origin-configuration/authenticated-origin-pull/).
+
+## Rollback and backups
+
+Keep an immutable checkout of the previous production release and a verified
+backup before each release. Roll back a compatible application schema with
+`sudo infra/production/ops.py rollback /path/to/previous/release`. This
+runs the deployment checks using the same project and external secrets.
+Restore database data separately if the previous schema is incompatible.
+Roll back any changed origin configuration by restoring the saved files
+under `/etc/farewander`, testing Nginx, then reloading. Previous certificate
+pairs can be reinstalled with the certificate command. For a fail-closed
+shutdown, run `sudo infra/production/ops.py stop-origin /srv/farewander`.
+The firewall and persistent volumes stay in place.
+
+For the backup commands in [Deployment](DEPLOYMENT.md), use this Compose
+prefix from the release directory and keep backups outside Git:
+
+```sh
+sudo docker compose --project-name farewander-production \
+  --env-file /etc/farewander/production.env \
+  -f compose.yaml -f compose.production.yaml
+```
+
+Production still uses fixtures. A live fare provider requires a separate data
+authorization and validation process.

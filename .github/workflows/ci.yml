@@ -76,6 +76,15 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: '3.13'}
       - run: pip install httpx
+      - name: Check production ports and frontend network
+        run: |
+          docker compose -f compose.yaml -f compose.production.yaml config --format json | python -c '
+          import json, sys
+          config = json.load(sys.stdin)
+          assert all(not s.get("ports") and not s.get("network_mode") for s in config["services"].values())
+          assert config["services"]["web"]["networks"]["edge"]["ipv4_address"] == "172.30.247.2"
+          assert config["networks"]["private"]["internal"]
+          '
       - run: docker compose config --quiet && docker compose build && docker compose up -d --wait
       - run: python scripts/compose-smoke.py && python scripts/check-deployment.py
       - run: docker compose --profile worker run --rm worker python -m farewander.worker --once
