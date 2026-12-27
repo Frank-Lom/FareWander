@@ -52,3 +52,7 @@ No official public GoWild availability API has been verified. Develop a fixture 
 
 ## Licensing and branding
 Choose an OSI-approved permissive license (MIT or Apache-2.0) with the owner's preference if not already present. FareWander should have its own identity; reference Frontier or GoWild only descriptively and make non-affiliation clear.
+
+## Full-scope research and pragmatic operations
+
+Do not reduce FareWander to a generic flight fixture UI: user expects reverse-return discovery, same-day adventures, domestic/international window-aware searching, alternative airports, paid/award return fallback where authorized, flexible unlimited stays, two-passenger pricing, reusable dreams and deduplicated alerts, history and real-world trip risk explanations. See [REFERENCE_PROJECTS.md](REFERENCE_PROJECTS.md) for community design references and [RESOURCE_POLICY.md](RESOURCE_POLICY.md) for measured VPS budgets, bounded cleanup and backup distinctions. Implement incrementally without inventing current availability.
