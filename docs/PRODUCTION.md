@@ -291,3 +291,45 @@ Container figures total roughly 232 MiB in Docker's memory accounting.
 Round 3 keeps all fare feeds in demo mode. Discord remains disabled unless
 the operator explicitly installs its key and enables the separate worker
 egress override. See [development and notification setup](DEVELOPMENT.md).
+
+## Round 4 application release
+
+Verified 2026-12-27 21:48 UTC on commit
+`956e64056deda09e50767bab2f2d391948bf3cbb`. GitHub Actions run
+[52176077850](https://github.com/Frank-Lom/FareWander/actions/runs/52176077850)
+passed API, PostgreSQL/Redis, web, Playwright, dependency-audit and Compose
+jobs. Migration `0003` is applied. `/api/ready` returned HTTP 200 locally
+through the installed Origin CA and through Cloudflare on both IPv4 and IPv6;
+the apex and `/admin` returned HTTP 200. The search API returned fixture
+provenance, `demo: true`, `bookable: false`, and its conspicuous synthetic-data
+notice. HTTP www redirects to HTTPS, and HTTPS www redirects to the apex with
+path and query intact. API responses send `private, no-store`.
+
+PostgreSQL, Redis, web and API are healthy. The worker heartbeat is healthy,
+the scan queue is empty, and the migration container exited successfully.
+Discord, email and browser push are not configured or enabled. Docker has zero
+published ports; host TCP 80 has no listener and Nginx listens on TCP 443 for
+IPv4 and IPv6. The Nginx, TLS and Cloudflare real-IP/firewall configuration
+files had identical hashes before and after this app-only rollout; Nginx and
+the firewall remained active. No DNS, certificate, firewall or ingress
+configuration was changed.
+
+| Measurement | Before rollout | After rollout |
+|---|---:|---:|
+| CPU | 2 vCPU; load 0.28 / 0.32 / 0.24 | 2 vCPU; load 0.39 / 0.38 / 0.36 |
+| RAM | 1,973 MiB total; 662 MiB available | 1,973 MiB total; 639 MiB available |
+| Swap | 0 MiB | 0 MiB |
+| Root disk available | 16,719,839,232 bytes (15.57 GiB) | 16,279,957,504 bytes (15.16 GiB) |
+| FareWander container memory | About 232 MiB | About 232 MiB |
+
+The after container snapshot was taken during light request activity. Container
+memory after deploy was web 39 MiB, API 78 MiB, worker 62 MiB, Redis 10 MiB and
+PostgreSQL 43 MiB. Three unreferenced older FareWander images and five local
+pytest/Python cache directories were removed. The previous API and web images
+remain for bounded rollback; the old migration image was stale and failed to
+recognize revision `0002`, so it was discarded after the new migration image
+succeeded. Docker reports 1.134 GiB of images and 1.17 GiB of shared BuildKit
+cache, recently reused for this deployment. The cache was retained because
+disk has more than 15 GiB free and removing it would force repeated dependency
+builds. Net root-disk use rose about 419 MiB for the release images and build
+cache. No production data or secret files were removed.
