@@ -171,8 +171,14 @@ Restore the previous include and validate/reload if the edge check fails.
 
 ## Rollback and backups
 
-Keep an immutable checkout of the previous production release and a verified
-backup before each release. Roll back a compatible application schema with
+Use Git commits/tags for code rollback and retain at most a bounded last-known-good
+release/image when needed. **Do not make pre-release repository archives or full
+database backups for every change.** Before real user data exists, disposable
+fixture/test volumes do not require historical backups. Once real user data is
+collected, maintain tested encrypted off-host backups of persistent data with a
+modest retention policy; take an additional verified snapshot only before
+irreversible/destructive data migrations. See [RESOURCE_POLICY.md](RESOURCE_POLICY.md).
+Roll back a compatible application schema with
 `sudo infra/production/ops.py rollback /path/to/previous/release`. This
 runs the deployment checks using the same project and external secrets.
 Restore database data separately if the previous schema is incompatible.
