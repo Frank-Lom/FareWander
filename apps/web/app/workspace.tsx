@@ -6,7 +6,7 @@ import DiscordSettings from './discord-settings';
 
 type History = {
   observations: { label: string; source: string; demo: boolean; fare_mode: string; current_cents: number | null;
-    available: boolean; first_seen: string; last_seen: string }[];
+    party: number; available: boolean; first_seen: string; last_seen: string }[];
   changes: { label: string; demo: boolean; changed_at: string; old_cents: number | null;
     new_cents: number | null; available: boolean }[];
 };
