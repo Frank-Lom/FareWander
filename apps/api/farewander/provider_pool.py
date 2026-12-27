@@ -10,7 +10,7 @@ from redis.exceptions import RedisError
 
 from .cache import SearchCache
 from .models import Quote, Search
-from .providers import Provider
+from .providers import Provider, ProviderFailure
 
 QUOTES = TypeAdapter(list[Quote])
 
@@ -30,6 +30,7 @@ class Source:
     capabilities: Capabilities
     last_success: str | None = None
     last_failure: str | None = None
+    last_failure_code: str | None = None
     failures: int = 0
     retry_at: float = 0
     requests: int = 0
@@ -119,17 +120,28 @@ class ProviderPool:
                         source.latency_ms_avg * 0.8 + elapsed * 0.2
                     )
                     source.requests += 1
+                except ProviderFailure as exc:
+                    source.failures += 1
+                    source.errors += 1
+                    source.requests += 1
+                    source.last_failure = now.isoformat()
+                    source.last_failure_code = exc.code
+                    source.retry_at = monotonic() + min(300, 2 ** min(source.failures, 8))
+                    unavailable.append(source.adapter.name)
+                    continue
                 except Exception:
                     source.failures += 1
                     source.errors += 1
                     source.requests += 1
                     source.last_failure = now.isoformat()
+                    source.last_failure_code = "upstream_error"
                     source.retry_at = monotonic() + min(300, 2 ** min(source.failures, 8))
                     unavailable.append(source.adapter.name)
                     continue
                 fetched = now.isoformat()
                 expires = (now + timedelta(seconds=caps.ttl_seconds)).isoformat()
                 source.last_success = fetched
+                source.last_failure_code = None
                 source.failures = 0
                 source.retry_at = 0
                 self.cache.put(key, {"fetched_at": fetched, "expires_at": expires,
@@ -143,7 +155,8 @@ class ProviderPool:
                  "fares": sorted(s.capabilities.fares),
                  "requests_per_minute": s.capabilities.requests_per_minute,
                  "ttl_seconds": s.capabilities.ttl_seconds, "last_success": s.last_success,
-                 "last_failure": s.last_failure, "consecutive_failures": s.failures,
+                 "last_failure": s.last_failure, "last_failure_code": s.last_failure_code,
+                 "consecutive_failures": s.failures,
                  "backing_off": monotonic() < s.retry_at, "requests": s.requests,
                  "errors": s.errors, "cache_hits": s.cache_hits,
                  "latency_ms_avg": round(s.latency_ms_avg, 1)} for s in self.sources]

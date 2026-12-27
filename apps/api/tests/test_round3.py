@@ -10,7 +10,7 @@ from farewander.history import history_for, record_observation
 from farewander.matching import ranked_trips
 from farewander.models import Search
 from farewander.provider_pool import Capabilities, ProviderPool, Source
-from farewander.providers import FixtureProvider
+from farewander.providers import FixtureProvider, ProviderFailure
 from farewander.storage import DiscordChannel, DiscordJob
 
 
@@ -21,7 +21,7 @@ def test_provider_failure_isolated_and_scope_shared():
         name = "broken"
 
         def search(self, query):
-            raise RuntimeError("upstream private error")
+            raise ProviderFailure("access_blocked")
 
     caps = Capabilities(frozenset({"pass", "paid"}), True, 0, 120, True)
     pool = ProviderPool(SearchCache(), [Source(Broken(), caps), Source(good, caps)])
@@ -34,6 +34,8 @@ def test_provider_failure_isolated_and_scope_shared():
     observations, _ = pool.observe(filtered, demo=True)
     assert observations[0].cached
     assert pool.health()[0]["consecutive_failures"] == 1
+    assert pool.health()[0]["last_failure_code"] == "access_blocked"
+    assert "private" not in str(pool.health()).lower()
     assert pool.observe(query, demo=False) == ([], [])
 
 

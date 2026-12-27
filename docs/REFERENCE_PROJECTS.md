@@ -49,3 +49,54 @@ showing alternative return airports with ground-transfer requirements, authorize
 award and regular fares, booking-window and disruption context, and external
 notification delivery. The evidence needed for real fares remains in
 [DATA_SOURCES.md](DATA_SOURCES.md).
+
+## Source-code review · 2026-12-28
+
+The requested repositories were cloned temporarily and inspected at their
+default-branch commits, including source, dependency manifests, recent history,
+licenses, open issues and pull requests. `gowild-search` PR #1 was fetched as
+`origin/pr-1`. No project was run against Frontier and no airline endpoint was
+queried. GitHub source links below identify the reviewed code areas.
+
+| Project | What the implementation actually does | Reuse and FareWander decision |
+|---|---|---|
+| [gowild-search](https://github.com/nathan815/gowild-search) | `lib/frontier-api.ts` launches Chromium with Playwright, loads a Frontier booking page, reads embedded `window.FlightData`, then classifies a GoWild fare when the payload has the fare enabled flag, positive fare and fare key. `app/api/search/route.ts` accepts one origin, destination and date. The package also includes SQLite, cron, email and push dependencies. PR #1 only changes Fly deployment files and lockfile, not search behavior. | No license was found in the checked tree, so code reuse is not permitted by default. Its scrape path is explicitly outside FareWander's allowed methods. Keep the full-leg identity / match-storage concepts already reflected in FareWander; do not add browser automation. |
+| [flights](https://github.com/ericchansen/flights) | `src/flights/providers/frontier/client.py` obtains a public-facing APIM key from Frontier's environment endpoint, mints an anonymous session token through a GraphQL operation, and queries an undocumented low-fare endpoint. Its MIT-licensed core normalizes Airport, DayFare and Flight with cash tiers, miles, fees, stops and provider-specific extras. The SQLite crawler resumes route/date windows and caches invalid markets; the map is an offline snapshot. | The data-access client is unofficial and is not reused. The normalized distinctions (fare vs mileage cash, exact flight vs market-level nonstop, observation timestamp) already exist or are separated in FareWander; no duplicate model or crawler is needed. |
+| [FrontierWildWatch](https://github.com/sallywhite-git/FrontierWildWatch) | `src/frontier_client.py` implements its documented signed mobile path. The scanner's `QueryOutcome` and `QueryDiagnostics` distinguish blocked, network, parse and schema-change outcomes; the state store bounds run history and tracks cooldowns/seen keys. Its notifier is Telegram. | MIT license does not authorize the documented anti-bot evasion. Do not import its client/signing logic. Its bounded, typed failure reporting is useful: FareWander now records a safe last failure code in provider health without returning upstream details. |
+| [GWsearch](https://github.com/fly-metothemoon/GWsearch) | `gowild_scraper.py` loops through a hardcoded destination list, requests the schedule and booking pages, optionally reads browser cookies, and marks next-day return presence. The README's examples expose how a failed request could be rendered as zero destinations. | No license was found in the checked tree. Do not reuse its code or cookie access. FareWander already keeps provider failure separate from empty quote results and supports return matching. |
+
+Review of [GWsearch issue #8](https://github.com/fly-metothemoon/GWsearch/issues/8)
+and [issue #9](https://github.com/fly-metothemoon/GWsearch/issues/9) confirms
+reported page changes and HTTP 403 errors in 2024. The reports are historical,
+not a current live test. They reinforce that an access block must never be
+shown as a zero-result search. `gowild-search` had its single open PR (#1),
+which contains the deployment follow-up; no standalone issues were listed.
+`flights` had no standalone issues; its closed PRs include the multi-provider
+SDK, map and trip-planner work, plus open dependency-update PRs. `FrontierWildWatch`
+had no listed issues or PRs. `GWsearch` also has open reports #6, #8 and #9
+alongside the 403 report #2 and missing-airport report #1; open PR #7 proposes
+packaging metadata. These are repository state observations from this review,
+not a claim that the upstream projects are actively maintained or operational.
+
+The public [1491 Club](https://www.the1491club.com/) site did not expose
+machine-readable content to this review tool; no claims about its live backend
+or data access were verified. The accessible [How To GoWild](https://www.howtogowild.com/)
+page presents airport personalization, a booking-window calendar, route and
+departure views, return/award calculators and explanatory fare-window context.
+Its own explanatory text says schedules and estimated positions do not establish
+GoWild inventory, and its booking window is tied to departure-local calendar
+dates. We use these as UX ideas only. Its statements about Frontier's current
+terms are not independently verified here.
+
+### Integration boundary
+
+No compatible, licensed and authorized GoWild inventory client was found among
+these references. The Frontier integrations depend on undocumented interfaces,
+browser state or a mobile signing path; FareWander must not operationalize
+them. No ordinary-fare or award source in these repositories offers a verified
+authorized method that can be imported into production without supplier
+approval and credentials. The operator-configured provider records therefore
+remain disabled and cannot be represented as connected. The actionable next
+step for real fares is an owner-approved supplier agreement/API credential and
+its supported documented API, followed by a dedicated adapter and contract
+tests. Paid API calls have not been enabled.
