@@ -1,0 +1,56 @@
+# FareWander
+
+**Discover flexible, affordable trips — without guessing how you'll get home.**
+
+FareWander is an open-source, self-hostable flight discovery and trip-matching platform. The initial focus is Frontier Airlines GoWild Pass travel, with a provider-agnostic architecture designed to accommodate other fare sources later.
+
+> **Status:** Project initialization. **Live GoWild data access is not yet verified.** Never present simulated results as bookable fares.
+
+## Product direction
+
+- Discover one-way, round-trip, same-day, and multi-day journeys.
+- Compare GoWild fares with regular paid return alternatives and, when supported, award options.
+- Respect passenger counts, airport preferences, dates, destination stay duration, total budgets, and allowable connections.
+- Allow flexible trips with no upper stay limit, plus user-configurable min/max durations.
+- Support favorites, additional airports, saved dream trips, and alerts when eligible trips appear.
+- Surface **price per traveler and trip total**, source, retrieval timestamp, fare conditions, and return-booking status.
+- Provide a responsive web app, user accounts, notification preferences, and admin/diagnostic tools.
+- Track scan history and costs to evaluate pass savings, avoiding misleading guarantees about GoWild inventory.
+
+## Data-source policy
+
+GoWild availability is different from ordinary available seats. **Do not assume a published flight or a regular fare implies GoWild bookability.**
+
+Investigate official/authorized partner options first. For permitted third-party integrations, evaluate terms, licensing, rate limits, authentication, data correctness, and maintenance burden. Do not bypass CAPTCHAs, bot detection, paywalls, or account restrictions. Do not commit credentials, cookies, or session tokens. Implement a deterministic fixture provider so development can proceed even without live fare access. Clearly label fixture/mock prices as **demo**, and disable live booking claims until a legitimate provider has been verified.
+
+All booking actions should redirect to the airline/provider's official booking flow; FareWander is not a ticket seller or an automated reservation bot.
+
+## Architecture target
+
+- **Web:** Next.js / TypeScript, responsive and accessible, polished visual design.
+- **API:** Python FastAPI, Pydantic validation, documented endpoints.
+- **Database:** PostgreSQL with versioned migrations.
+- **Jobs/cache:** Redis, scheduled bounded polling with deduplication, jitter, and rate limits.
+- **Deployment:** Docker Compose on one Linux VPS, reverse proxy with HTTPS, health checks, persistent storage, database backup instructions.
+- **Testing:** Provider contract tests, trip-matching tests, frontend smoke tests, security/deployment checks.
+- **Observability:** Structured logs, scan/error metrics, provider health, retention/cleanup policies.
+
+Keep a modular provider interface and avoid unnecessary microservices. A simpler stack is acceptable if justified by evidence in an architecture decision record.
+
+## Initial milestone
+
+1. Audit the VPS runtime before making changes; preserve existing applications and ports.
+2. Validate the availability and permitted use of a real GoWild fare source **before** building a dependency on it.
+3. Scaffold the monorepo, containerized development stack, CI, fixture provider, and basic API.
+4. Build an interactive flight/trip discovery UI using explicitly labeled demo data.
+5. Implement outbound/return matching, saved wishes, and notification interfaces; test edge cases.
+6. Add live providers only after actual payloads, terms, and price/seat correctness are verified.
+7. Document deployment, secrets, backups, monitoring, rollback, limitations, and known gaps.
+
+## Getting started
+
+See [AGENTS.md](AGENTS.md) for Codex implementation instructions and [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md) for product scope and acceptance criteria.
+
+## Community
+
+We welcome issues, bug reports, and contributions. Avoid adding anything that impersonates or suggests affiliation with Frontier Airlines. FareWander is independent and unaffiliated.
