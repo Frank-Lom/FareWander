@@ -89,7 +89,9 @@ Validation caught and corrected insufficient text contrast, a comma-list editing
 bug, malformed tmpfs YAML, and the need for a web edge bridge to publish the
 loopback port. Extracted Docker test tooling also needed container DNS tools
 and a static init binary compatible with both base distributions; these were
-test-host corrections, not changes to existing services.
+test-host corrections, not changes to existing services. The first remote CI
+run exposed GitHub runner tokenization of single-quoted service health commands;
+health commands use double quotes and CI service ports bind loopback explicitly.
 
 ## Deployment and remaining work
 

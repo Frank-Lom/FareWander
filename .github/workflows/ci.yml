@@ -12,12 +12,12 @@ jobs:
           POSTGRES_USER: farewander
           POSTGRES_PASSWORD: ci-only-disposable
           POSTGRES_DB: farewander
-        ports: ['5432:5432']
-        options: --health-cmd='pg_isready -U farewander' --health-interval=5s --health-timeout=3s --health-retries=20
+        ports: ['127.0.0.1:5432:5432']
+        options: --health-cmd "pg_isready -U farewander" --health-interval=5s --health-timeout=3s --health-retries=20
       redis:
         image: redis:7-bookworm
-        ports: ['6379:6379']
-        options: --health-cmd='redis-cli ping' --health-interval=5s --health-timeout=3s --health-retries=20
+        ports: ['127.0.0.1:6379:6379']
+        options: --health-cmd "redis-cli ping" --health-interval=5s --health-timeout=3s --health-retries=20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
