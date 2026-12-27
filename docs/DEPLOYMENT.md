@@ -20,7 +20,8 @@ runtime environment values; host root and Docker administrators can read them.
 A secret manager and database role separation are recommended before launch.
 
 Application containers run non-root, drop capabilities, use read-only filesystems,
-health checks, bounded logs and private services. PostgreSQL's official image
+health checks, bounded logs and private backend services. Only the web joins a separate edge bridge
+for loopback publishing. PostgreSQL's official image
 uses its standard privilege-dropping initialization. The application role is explicitly NOSUPERUSER/NOCREATEDB/NOCREATEROLE, owns
 only FareWander's dedicated database and is separate from the bootstrap postgres
 role. Set a unique POSTGRES_ADMIN_PASSWORD as well as POSTGRES_PASSWORD; never
@@ -43,7 +44,9 @@ include no booking URL. Airline information links are informational only.
 
 ## Future public HTTPS activation (requires owner authorization)
 
-Obtain a domain and explicit authorization first. Review OS security updates,
+Obtain a domain and explicit authorization first. Require Docker Engine 28+
+for its localhost port-isolation fixes; the isolated validation daemon on this
+VPS has IP forwarding disabled and is not a public deployment. Review OS security updates,
 supplier rights, backups, memory headroom and abuse testing. Use an approved
 reverse proxy to terminate TLS and proxy to 127.0.0.1:3180; set PUBLIC_ORIGIN
 to the exact HTTPS origin and COOKIE_SECURE=true. Retain the loopback bind;

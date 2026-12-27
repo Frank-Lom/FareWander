@@ -78,7 +78,7 @@ services:
     environment:
       NEXT_TELEMETRY_DISABLED: '1'
     ports: ['127.0.0.1:3180:3180']
-    networks: [private]
+    networks: [private, edge]
     depends_on:
       api: {condition: service_healthy}
     init: true
@@ -106,3 +106,5 @@ volumes:
 networks:
   private:
     internal: true
+  edge:
+    driver: bridge

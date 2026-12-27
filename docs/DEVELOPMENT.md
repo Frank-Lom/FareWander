@@ -1,7 +1,7 @@
 # Development
 
 Use Python 3.12+ (tested 3.13), Node 22.12+ (Node 20 can build the app but
-current axe tooling requires 22), Git, Docker Engine + Compose v2 for full-stack
+current axe tooling requires 22), Git, Docker Engine 28+ with Compose v2 for full-stack
 integration. Read AGENTS.md before changes. This repository contains no live
 provider. MIT covers original application code, not third-party airline data.
 
@@ -52,7 +52,8 @@ docker compose ps
 ```
 
 Compose publishes only 127.0.0.1:3180. PostgreSQL, Redis and API have no host
-ports, and the runtime network is internal (no external delivery). An init
+ports, and the backend network is internal; only the web also joins an edge bridge for
+loopback publishing (no external notification delivery exists). An init
 job runs versioned migrations before the API starts. Database storage is
 persistent; Redis is disposable. Optional fixture worker:
 
