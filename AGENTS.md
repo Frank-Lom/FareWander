@@ -44,3 +44,9 @@ A functional locally testable application with fixture provider; initial respons
 - Keep production Compose free of published ports. Preserve SSH and established
   traffic during firewall updates, validate Nginx before reload, and keep origin
   keys and production secrets under root-only paths outside Git.
+
+## Explicit project references and full scope
+- **Required reading:** [docs/REFERENCE_PROJECTS.md](docs/REFERENCE_PROJECTS.md). Evaluate the five named community projects as *design/research references* and record concrete feature and schema comparisons. Do not assume any provides lawful programmatic access; Frontier terms and access controls still govern.
+- **Required owner preferences:** [docs/RESOURCE_POLICY.md](docs/RESOURCE_POLICY.md). On this approximately 2 vCPU / 2 GiB VPS, optimize measured memory, CPU, disk, cache, scan budgets and build parallelism. Clean up project-owned disposable artifacts after verification; avoid junk archives or unbounded backup/release retention.
+- Round 1 is already implemented. **Continue and improve existing code; do not re-scaffold, duplicate modules or overwrite working implementation.** Codex should read the latest Round 1 report and production runbook before its next changes.
+- Distinguish current production activation blockers (Cloudflare Origin CA keys and Cloudflare dashboard configuration) from future live-fare provider authorization. Provide a usable fixture-only site without suggesting fixtures are real fares.
