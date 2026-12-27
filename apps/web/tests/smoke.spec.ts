@@ -15,6 +15,9 @@ test('demo discovery, detail, budget, empty state and accessibility', async ({ p
   expect(axe.violations).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBeTruthy();
   await page.screenshot({ path: `test-results/discovery-${info.project.name}.png`, fullPage: true });
+  await page.getByLabel('Destination airport codes').fill('');
+  await page.getByLabel('Destination airport codes').pressSequentially('LAS, DTW');
+  await expect(page.getByLabel('Destination airport codes')).toHaveValue('LAS, DTW');
   await page.getByLabel('Party budget (USD)').fill('1');
   await page.getByRole('button', { name: 'Find a little adventure' }).click();
   await expect(page.getByRole('heading', { name: 'No fixture matches this time.' })).toBeVisible();

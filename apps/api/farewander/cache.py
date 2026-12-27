@@ -23,6 +23,7 @@ class SearchCache:
         if self.redis:
             try:
                 value = self.redis.get(key)
+                self.mode = "redis"
                 if value:
                     self.hits += 1
                     return json.loads(value)

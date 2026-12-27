@@ -54,3 +54,20 @@ See [AGENTS.md](AGENTS.md) for Codex implementation instructions and [docs/PROJE
 ## Community
 
 We welcome issues, bug reports, and contributions. Avoid adding anything that impersonates or suggests affiliation with Frontier Airlines. FareWander is independent and unaffiliated.
+
+## Round 1 implementation
+
+Fixture discovery, responsive trip details, accounts, private saved wishes,
+demo alert previews and protected diagnostics are implemented. All flight data
+is synthetic; there is no live provider or booking action.
+
+- [Local setup and checks](docs/DEVELOPMENT.md)
+- [Architecture and scope decisions](docs/ARCHITECTURE.md)
+- [Data-source evidence and activation gates](docs/DATA_SOURCES.md)
+- [Deployment, backups and rollback](docs/DEPLOYMENT.md)
+- [VPS audit](docs/VPS_AUDIT.md)
+
+Use Python 3.12+, Node 22.12+, and Docker Compose v2 for the full stack.
+The default website binds only to `127.0.0.1:3180`; no public deployment is
+configured. See the development guide for native SQLite mode or the PostgreSQL/
+Redis Compose stack. MIT licensed; independent of Frontier Airlines.

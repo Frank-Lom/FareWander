@@ -21,6 +21,13 @@ Installed development tooling: git, curl/CA certificate updates, Node/npm,
 Python venv, ripgrep, Docker CLI/Compose only. Git was initially absent;
 its installation preceded the supplementary timer/firewall/DNS audit. No
 container daemon or public listener was installed by that tooling step.
+Chromium and its required system libraries were installed for browser checks.
+For container validation, Debian docker.io/containerd/runc/tini packages were
+extracted under ignored .tools rather than installing system services. A
+temporary daemon uses a dedicated Unix socket and data root; iptables, IPv6
+iptables, IP forwarding and masquerading changes are explicitly disabled.
+The iptables package was added for Docker DNS rules inside container namespaces;
+host nftables rules remained unchanged. The test daemon is stopped afterward.
 Repository: /srv/farewander, cloned from the requested GitHub repository.
 
 Application processes used for validation bind loopback only and are stopped

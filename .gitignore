@@ -24,3 +24,4 @@ test-results/
 playwright-report/
 .tools/
 .docker-data/
+*.egg-info/

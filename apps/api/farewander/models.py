@@ -1,4 +1,4 @@
-from datetime import date, datetime, time
+from datetime import UTC, date, datetime, time
 from enum import StrEnum
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -50,6 +50,13 @@ class Segment(Model):
     taxes_cents: int | None = Field(default=None, ge=0)
     mandatory_fees_cents: int | None = Field(default=None, ge=0)
     baggage_cents: int | None = Field(default=None, ge=0)
+
+    @field_validator("departure", "arrival")
+    @classmethod
+    def utc_time(cls, value):
+        if value.tzinfo is None:
+            raise ValueError("Flight times must include UTC offsets")
+        return value.astimezone(UTC)
 
     @model_validator(mode="after")
     def chronological(self):
