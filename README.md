@@ -74,3 +74,7 @@ Redis Compose stack. MIT licensed; independent of Frontier Airlines.
 
 Production uses a Cloudflare-only HTTPS origin on `farewander.net` with Nginx
 and private container networking. See the [production origin runbook](docs/PRODUCTION.md).
+
+## Community references and operational budget
+
+See [community project research](docs/REFERENCE_PROJECTS.md) for named GoWild scanner references and [resource-conscious operations](docs/RESOURCE_POLICY.md) for performance, build cleanup, retention and realistic rollback rules on the 2-vCPU/2-GiB VPS. These references do not authorize scraping or prove live fare access.
