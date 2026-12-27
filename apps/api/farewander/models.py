@@ -178,6 +178,8 @@ class Trip(Model):
 class AlertRule(Model):
     enabled: bool = False
     discord: bool = False
+    email: bool = False
+    browser_push: bool = False
     timezone: str = "America/Chicago"
     quiet_start: int = Field(default=22, ge=0, le=23)
     quiet_end: int = Field(default=8, ge=0, le=23)

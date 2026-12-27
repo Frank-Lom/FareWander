@@ -13,6 +13,8 @@ class User(Base):
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     username: Mapped[str] = mapped_column(String(64), unique=True)
     password: Mapped[str] = mapped_column(Text)
+    role: Mapped[str] = mapped_column(String(16), default="user", server_default="user")
+    active: Mapped[bool] = mapped_column(default=True, server_default="true")
 
 
 class Session(Base):
@@ -95,3 +97,93 @@ class DiscordJob(Base):
     created: Mapped[int] = mapped_column(index=True)
     state: Mapped[str] = mapped_column(String(16), default="pending")
     wish_id: Mapped[str | None] = mapped_column(String(40))
+
+
+class RuntimeSetting(Base):
+    __tablename__ = "runtime_settings"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[dict] = mapped_column(JSON)
+    updated_at: Mapped[str] = mapped_column(String(40))
+
+
+class ProviderConfig(Base):
+    __tablename__ = "provider_configs"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    name: Mapped[str] = mapped_column(String(80), unique=True)
+    kind: Mapped[str] = mapped_column(String(32))
+    capabilities: Mapped[list] = mapped_column(JSON)
+    limits: Mapped[dict] = mapped_column(JSON)
+    options: Mapped[dict] = mapped_column(JSON)
+    credential_ciphertext: Mapped[str | None] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(default=False)
+    approved_by: Mapped[str | None] = mapped_column(String(120))
+    updated_at: Mapped[str] = mapped_column(String(40))
+
+
+class AdminAudit(Base):
+    __tablename__ = "admin_audit"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    actor: Mapped[str] = mapped_column(String(80))
+    action: Mapped[str] = mapped_column(String(64), index=True)
+    target: Mapped[str] = mapped_column(String(120))
+    detail: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[str] = mapped_column(String(40), index=True)
+
+
+class ScanRun(Base):
+    __tablename__ = "scan_runs"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    origin: Mapped[str] = mapped_column(String(16))
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    requested_at: Mapped[str] = mapped_column(String(40))
+    started_at: Mapped[str | None] = mapped_column(String(40))
+    finished_at: Mapped[str | None] = mapped_column(String(40))
+    scanned: Mapped[int] = mapped_column(Integer, default=0)
+    queued: Mapped[int] = mapped_column(Integer, default=0)
+    sent: Mapped[int] = mapped_column(Integer, default=0)
+    error_type: Mapped[str | None] = mapped_column(String(80))
+
+
+class WorkerState(Base):
+    __tablename__ = "worker_state"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    started_at: Mapped[str] = mapped_column(String(40))
+    heartbeat_at: Mapped[str] = mapped_column(String(40))
+    last_success_at: Mapped[str | None] = mapped_column(String(40))
+    status: Mapped[str] = mapped_column(String(16))
+
+
+class NotificationPreference(Base):
+    __tablename__ = "notification_preferences"
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    email_address: Mapped[str | None] = mapped_column(String(254))
+    email_enabled: Mapped[bool] = mapped_column(default=False)
+    push_enabled: Mapped[bool] = mapped_column(default=False)
+    timezone: Mapped[str] = mapped_column(String(64), default="America/Chicago")
+    quiet_start: Mapped[int] = mapped_column(Integer, default=22)
+    quiet_end: Mapped[int] = mapped_column(Integer, default=8)
+    cooldown_minutes: Mapped[int] = mapped_column(Integer, default=30)
+    last_email_delivery: Mapped[int] = mapped_column(Integer, default=0)
+    last_push_delivery: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class PushSubscription(Base):
+    __tablename__ = "push_subscriptions"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    ciphertext: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(String(40))
+
+
+class DeliveryJob(Base):
+    __tablename__ = "delivery_jobs"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    wish_id: Mapped[str | None] = mapped_column(String(40))
+    channel: Mapped[str] = mapped_column(String(16))
+    event_key: Mapped[str] = mapped_column(String(64))
+    subject: Mapped[str] = mapped_column(String(160))
+    content: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(String(40), index=True)
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    failure_code: Mapped[str | None] = mapped_column(String(64))

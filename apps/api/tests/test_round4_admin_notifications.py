@@ -1,0 +1,189 @@
+from datetime import UTC, datetime
+
+from cryptography.fernet import Fernet
+from sqlalchemy import select
+
+from farewander.delivery import drain_deliveries
+from farewander.storage import AdminAudit, DeliveryJob, ProviderConfig, PushSubscription, ScanRun, User
+from farewander.worker import run_once
+
+
+def admin_headers():
+    return {"Authorization": "Bearer test-admin-" + "a" * 32}
+
+
+def test_admin_provider_config_is_encrypted_redacted_and_never_activates(client, monkeypatch):
+    key = Fernet.generate_key().decode()
+    monkeypatch.setenv("PROVIDER_ENCRYPTION_KEY", key)
+    token = "oag-subscription-example-not-real"
+    result = client.post("/api/admin/providers", headers=admin_headers(), json={
+        "name": "OAG sample", "kind": "oag_schedules", "capabilities": ["schedule"],
+        "requests_per_minute": 20, "ttl_seconds": 900, "credential": token,
+        "options": {"market": "global"}, "enabled": False,
+    })
+    assert result.status_code == 201
+    assert token not in result.text
+    assert "credential_ciphertext" not in result.text
+    with client.app.state.sessions() as db:
+        saved = db.scalar(select(ProviderConfig))
+        assert token not in saved.credential_ciphertext
+        assert Fernet(key.encode()).decrypt(saved.credential_ciphertext.encode()).decode() == token
+        assert saved.enabled is False
+    rejected = client.post("/api/admin/providers", headers=admin_headers(), json={
+        "name": "Not active", "kind": "frontier_gowild", "capabilities": ["pass"],
+        "requests_per_minute": 1, "ttl_seconds": 60, "enabled": True,
+        "authorization_reference": "contract-record-123",
+    })
+    assert rejected.status_code == 409
+    wrong_scope = client.post("/api/admin/providers", headers=admin_headers(), json={
+        "name": "Wrong OAG scope", "kind": "oag_schedules", "capabilities": ["paid"],
+        "requests_per_minute": 1, "ttl_seconds": 60,
+    })
+    assert wrong_scope.status_code == 422
+    hidden_credential = client.post("/api/admin/providers", headers=admin_headers(), json={
+        "name": "Secret in options", "kind": "oag_schedules", "capabilities": ["schedule"],
+        "requests_per_minute": 1, "ttl_seconds": 60, "options": {"apiKey": "do-not-store"},
+    })
+    assert hidden_credential.status_code == 422
+
+
+def test_admin_dashboard_roles_schedule_scan_and_maintenance(client):
+    assert client.get("/api/admin/dashboard").status_code == 401
+    dashboard = client.get("/api/admin/dashboard", headers=admin_headers())
+    assert dashboard.status_code == 200
+    assert dashboard.json()["live_provider_enabled"] is False
+    assert dashboard.json()["metrics"]["provider_health"][0]["demo"] is True
+
+    account = client.post("/api/auth/register", json={"username": "roundfour-user", "password": "safe-test-password-123"})
+    ident = client.app.state.sessions
+    with ident() as db:
+        user = db.scalar(select(User).where(User.username == "roundfour-user"))
+        user_id = user.id
+    changed = client.patch(f"/api/admin/users/{user_id}", headers=admin_headers(), json={"active": False, "role": "user"})
+    assert changed.status_code == 200 and changed.json()["active"] is False
+    client.cookies.set("fw_session", account.cookies.get("fw_session"), path="/api")
+    assert client.get("/api/wishes").status_code == 403
+    assert client.patch(f"/api/admin/users/{user_id}", headers=admin_headers(), json={"active": True, "role": "admin"}).json()["role"] == "admin"
+
+    schedule = client.put("/api/admin/schedule", headers=admin_headers(), json={
+        "interval_seconds": 3600, "max_wishes_per_run": 12, "history_days": 21,
+    })
+    assert schedule.status_code == 200 and schedule.json()["interval_seconds"] == 3600
+    queued = client.post("/api/admin/scans", headers=admin_headers())
+    assert queued.status_code == 202
+    with ident() as db:
+        assert db.get(ScanRun, queued.json()["id"]).status == "queued"
+        assert db.scalar(select(AdminAudit).where(AdminAudit.action == "user.updated"))
+
+    enabled = client.put("/api/admin/flags", headers=admin_headers(), json={"maintenance": True})
+    assert enabled.status_code == 200
+    assert client.post("/api/search", json={"destinations": ["LAS"]}).status_code == 503
+    assert client.get("/api/ready").status_code == 200
+    assert client.get("/api/admin/dashboard", headers=admin_headers()).status_code == 200
+    assert client.put("/api/admin/flags", headers=admin_headers(), json={"maintenance": False}).status_code == 200
+
+    client.post("/api/search", json={"destinations": ["LAS"]})
+    hidden_calendar = client.put("/api/admin/flags", headers=admin_headers(), json={
+        "maintenance": False, "calendar_enabled": False,
+    })
+    assert hidden_calendar.status_code == 200
+    assert client.post("/api/search", json={"destinations": ["LAS"]}).json()["calendar"] == []
+    assert client.put("/api/admin/flags", headers=admin_headers(), json={
+        "maintenance": False, "calendar_enabled": True,
+    }).status_code == 200
+    assert client.post("/api/search", json={"destinations": ["LAS"]}).json()["calendar"]
+
+
+def test_private_worker_consumes_admin_scan_request_and_records_health(client):
+    requested = client.post("/api/admin/scans", headers=admin_headers()).json()["id"]
+    result = run_once(client.app.state.sessions, scan_id=requested)
+    assert result["demo"] is True and result["sent"] == 0
+    with client.app.state.sessions() as db:
+        scan = db.get(ScanRun, requested)
+        assert scan.status == "succeeded"
+        assert scan.finished_at and scan.scanned == 0
+        assert db.scalar(select(ScanRun).where(ScanRun.status == "succeeded"))
+
+
+def test_email_delivery_is_opt_in_deduplicated_and_testable_without_network(client, monkeypatch, tmp_path):
+    password_file = tmp_path / "smtp-pass"
+    password_file.write_text("fake-test-only")
+    monkeypatch.setenv("NOTIFICATION_EGRESS_ENABLED", "true")
+    monkeypatch.setenv("SMTP_HOST", "mail.invalid")
+    monkeypatch.setenv("SMTP_FROM", "test@farewander.invalid")
+    monkeypatch.setenv("SMTP_PASSWORD_FILE", str(password_file))
+    admin = client.put("/api/admin/notifications", headers=admin_headers(), json={
+        "discord": False, "email": True, "browser_push": False,
+    })
+    assert admin.status_code == 200 and admin.json()["ready"]["email"]
+    auth = client.post("/api/auth/register", json={"username": "email-user", "password": "safe-test-password-124"})
+    csrf = auth.json()["csrf_token"]
+    headers = {"X-CSRF-Token": csrf}
+    pref = client.put("/api/notification-preferences", headers=headers, json={
+        "email_address": "traveler@example.invalid", "email_enabled": True,
+        "timezone": "America/Chicago", "quiet_start": 0, "quiet_end": 0,
+        "cooldown_minutes": 5,
+    })
+    assert pref.status_code == 200
+    wish = client.post("/api/wishes", headers=headers, json={
+        "name": "Email dream", "search": {"destinations": ["LAS"]},
+        "alerts": {"enabled": True, "email": True, "timezone": "America/Chicago",
+                   "quiet_start": 0, "quiet_end": 0, "minimum_drop_cents": 0},
+    })
+    assert wish.status_code == 201
+    monkeypatch.setenv("NOTIFICATION_EGRESS_ENABLED", "false")
+    run_once(client.app.state.sessions)
+    with client.app.state.sessions() as db:
+        pending = db.scalar(select(DeliveryJob).where(DeliveryJob.channel == "email"))
+        assert pending and pending.status == "pending"
+        assert "DEMO" in pending.content and "not verified" in pending.content
+        job_id = pending.id
+
+    sent = []
+    monkeypatch.setenv("NOTIFICATION_EGRESS_ENABLED", "true")
+    with client.app.state.sessions() as db:
+        count = drain_deliveries(db, datetime.now(UTC),
+                                 email_transport=lambda to, subject, body: (sent.append((to, subject, body)) or (True, None)))
+        assert count == 1
+        assert db.get(DeliveryJob, job_id).status == "delivered"
+    assert sent and sent[0][0] == "traveler@example.invalid"
+    client.cookies.set("fw_session", auth.cookies.get("fw_session"), path="/api")
+    assert client.get("/api/notifications/history").json()["items"]
+
+
+def test_push_subscription_is_encrypted_and_push_test_uses_fake_delivery(client, monkeypatch, tmp_path):
+    key = Fernet.generate_key().decode()
+    private_key = tmp_path / "vapid-private"
+    private_key.write_text("not-a-live-key-used-by-fake-transport")
+    monkeypatch.setenv("NOTIFICATION_ENCRYPTION_KEY", key)
+    monkeypatch.setenv("NOTIFICATION_EGRESS_ENABLED", "true")
+    monkeypatch.setenv("WEBPUSH_PUBLIC_KEY", "test-public-key")
+    monkeypatch.setenv("WEBPUSH_PRIVATE_KEY_FILE", str(private_key))
+    assert client.put("/api/admin/notifications", headers=admin_headers(), json={
+        "discord": False, "email": False, "browser_push": True,
+    }).status_code == 200
+    auth = client.post("/api/auth/register", json={"username": "push-user", "password": "safe-test-password-125"})
+    headers = {"X-CSRF-Token": auth.json()["csrf_token"]}
+    endpoint = "https://fcm.googleapis.com/fcm/send/example-endpoint-token"
+    sub = client.post("/api/notifications/push-subscription", headers=headers, json={
+        "endpoint": endpoint, "keys": {"p256dh": "abcdefghijk1234567890", "auth": "auth-key-123456789"},
+    })
+    assert sub.status_code == 201
+    assert endpoint not in sub.text
+    pref = client.put("/api/notification-preferences", headers=headers, json={
+        "email_enabled": False, "push_enabled": True, "timezone": "UTC",
+        "quiet_start": 0, "quiet_end": 0,
+    })
+    assert pref.status_code == 200
+    test = client.post("/api/notifications/browser_push/test", headers=headers)
+    assert test.status_code == 202
+    with client.app.state.sessions() as db:
+        stored = db.scalar(select(PushSubscription))
+        assert endpoint not in stored.ciphertext
+        assert endpoint in Fernet(key.encode()).decrypt(stored.ciphertext.encode()).decode()
+        job = db.scalar(select(DeliveryJob).where(DeliveryJob.channel == "browser_push"))
+        assert job and job.status == "pending"
+        result = drain_deliveries(db, datetime.now(UTC),
+                                  push_transport=lambda ciphertext, content: (True, None, False))
+        assert result == 1 and db.get(DeliveryJob, job.id).status == "delivered"
+    assert client.delete("/api/notifications/push-subscription", headers=headers).status_code == 204

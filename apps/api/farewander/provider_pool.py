@@ -32,6 +32,10 @@ class Source:
     last_failure: str | None = None
     failures: int = 0
     retry_at: float = 0
+    requests: int = 0
+    errors: int = 0
+    cache_hits: int = 0
+    latency_ms_avg: float = 0
 
 
 @dataclass(slots=True)
@@ -94,6 +98,7 @@ class ProviderPool:
                 cached = self.cache.get(key)
                 now = datetime.now(UTC)
                 if cached and datetime.fromisoformat(cached["expires_at"]) > now:
+                    source.cache_hits += 1
                     observations.append(Observation(source.adapter.name, cached["fetched_at"],
                                                     cached["expires_at"], QUOTES.validate_python(cached["quotes"]),
                                                     True, caps.complete_snapshots))
@@ -102,14 +107,22 @@ class ProviderPool:
                     unavailable.append(source.adapter.name)
                     continue
                 try:
+                    started = monotonic()
                     quotes = source.adapter.search(query)
+                    elapsed = max(0, (monotonic() - started) * 1000)
                     if len(quotes) > 4096 or any(
                         q.source != source.adapter.name or (q.confidence == "demo") != demo
                         or q.fare_mode not in caps.fares for q in quotes
                     ):
                         raise ValueError("Provider provenance or response size does not match registration")
+                    source.latency_ms_avg = elapsed if not source.requests else (
+                        source.latency_ms_avg * 0.8 + elapsed * 0.2
+                    )
+                    source.requests += 1
                 except Exception:
                     source.failures += 1
+                    source.errors += 1
+                    source.requests += 1
                     source.last_failure = now.isoformat()
                     source.retry_at = monotonic() + min(300, 2 ** min(source.failures, 8))
                     unavailable.append(source.adapter.name)
@@ -131,4 +144,6 @@ class ProviderPool:
                  "requests_per_minute": s.capabilities.requests_per_minute,
                  "ttl_seconds": s.capabilities.ttl_seconds, "last_success": s.last_success,
                  "last_failure": s.last_failure, "consecutive_failures": s.failures,
-                 "backing_off": monotonic() < s.retry_at} for s in self.sources]
+                 "backing_off": monotonic() < s.retry_at, "requests": s.requests,
+                 "errors": s.errors, "cache_hits": s.cache_hits,
+                 "latency_ms_avg": round(s.latency_ms_avg, 1)} for s in self.sources]

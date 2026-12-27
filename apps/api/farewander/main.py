@@ -1,7 +1,10 @@
+import hashlib
 import hmac
 import json
 import logging
 import os
+import shutil
+import resource
 import secrets
 import time
 from collections import OrderedDict, deque
@@ -16,14 +19,20 @@ from sqlalchemy.exc import IntegrityError
 
 from .cache import SearchCache
 from .history import history_for
+from .admin import (PROVIDER_CAPABILITIES, ChannelFlagsUpdate, FlagsUpdate, NotificationPreferencesInput,
+                    ProviderInput, PushSubscriptionInput, ScheduleUpdate, UserUpdate,
+                    encrypt_provider_credential, provider_public, runtime_channel_ready, secret_cipher)
 from .discord import DiscordSettings, cipher, protect, schedule
+from .delivery import email_ready, push_ready
 from .matching import ranked_trips
 from .models import AIRPORTS, Search, SearchResponse, WishInput
 from .notifications import preview
 from .providers import FixtureProvider
 from .provider_pool import Capabilities, ProviderPool, Source
 from .security import Credentials, password_hash, password_valid, token_hash
-from .storage import AlertEvent, DiscordChannel, DiscordJob, FareObservation, Session, User, Wish, make_database
+from .storage import (AdminAudit, AlertEvent, DeliveryJob, DiscordChannel, DiscordJob, FareChange, FareObservation,
+                      NotificationPreference, ProviderConfig, PushSubscription, RuntimeSetting, ScanRun,
+                      Session, User, Wish, WorkerState, make_database)
 
 logger = logging.getLogger("farewander")
 
@@ -40,11 +49,18 @@ def create_app(database_url=None):
         Source(app.state.provider, Capabilities(frozenset({"pass", "paid"}), True, 0, 120, True))
     ])
     app.state.metrics = {"searches": 0, "errors": 0, "provider_calls": 0, "provider_failures": 0, "last_success": None}
+    app.state.started_at = time.time()
+    app.state.maintenance = False
+    app.state.flags = {"maintenance": False, "calendar_enabled": True}
     buckets, rate_lock = OrderedDict(), Lock()
 
     @app.middleware("http")
     async def controls(request: Request, call_next):
         started = time.monotonic()
+        if (app.state.maintenance and request.url.path.startswith("/api/")
+                and not request.url.path.startswith(("/api/admin/", "/api/health", "/api/ready"))):
+            return JSONResponse({"detail": "FareWander is in scheduled maintenance."}, status_code=503,
+                                headers={"Retry-After": "300", "Cache-Control": "no-store"})
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             origin = request.headers.get("origin")
             allowed = os.getenv("PUBLIC_ORIGIN", "http://127.0.0.1:3180").rstrip("/")
@@ -92,10 +108,31 @@ def create_app(database_url=None):
         with sessions() as db:
             yield db
 
+    def audit(db, action, target, detail=None):
+        db.add(AdminAudit(id=uuid4().hex, actor="owner-token", action=action, target=target,
+                          detail=detail or {}, created_at=datetime.now(UTC).isoformat()))
+        count = db.scalar(select(func.count(AdminAudit.id)))
+        if count >= 10000:
+            oldest = select(AdminAudit.id).order_by(AdminAudit.created_at, AdminAudit.id).limit(count - 9999)
+            db.execute(delete(AdminAudit).where(AdminAudit.id.in_(oldest)))
+
+    def save_setting(db, key, value):
+        row = db.get(RuntimeSetting, key, with_for_update=True)
+        if row is None:
+            row = RuntimeSetting(key=key, value=value, updated_at=datetime.now(UTC).isoformat())
+            db.add(row)
+        else:
+            row.value = value
+            row.updated_at = datetime.now(UTC).isoformat()
+        return row
+
     def current_user(request: Request, db=Depends(db_session)):
         session = db.get(Session, token_hash(request.cookies.get("fw_session", "")))
         if not session or session.expires <= int(time.time()):
             raise HTTPException(401, "Sign in required")
+        user = db.get(User, session.user_id)
+        if not user or not user.active:
+            raise HTTPException(403, "Account is disabled")
         if request.method not in {"GET", "HEAD", "OPTIONS"} and not hmac.compare_digest(request.headers.get("x-csrf-token", ""), session.csrf):
             raise HTTPException(403, "Invalid CSRF token")
         return session
@@ -112,10 +149,21 @@ def create_app(database_url=None):
     @app.get("/api/ready")
     def ready(db=Depends(db_session)):
         db.execute(text("SELECT 1"))
+        flag_row = db.get(RuntimeSetting, "flags")
+        app.state.flags = flag_row.value if flag_row else {"maintenance": False, "calendar_enabled": True}
+        app.state.maintenance = bool(app.state.flags.get("maintenance", False))
         # Check schema as well as connectivity.
         db.execute(select(User.id).limit(1))
         db.execute(select(FareObservation.id).limit(1))
         db.execute(select(DiscordChannel.user_id).limit(1))
+        db.execute(select(RuntimeSetting.key).limit(1))
+        db.execute(select(ProviderConfig.id).limit(1))
+        db.execute(select(AdminAudit.id).limit(1))
+        db.execute(select(ScanRun.id).limit(1))
+        db.execute(select(WorkerState.id).limit(1))
+        db.execute(select(NotificationPreference.user_id).limit(1))
+        db.execute(select(PushSubscription.id).limit(1))
+        db.execute(select(DeliveryJob.id).limit(1))
         return {"status": "ready", "mode": "demo"}
 
     @app.get("/api/airports")
@@ -126,7 +174,8 @@ def create_app(database_url=None):
         key = app.state.providers.key(query)
         cached = app.state.cache.get(key)
         if cached is not None:
-            return {**cached, "cache": "hit", "cache_backend": app.state.cache.mode}
+            return {**cached, "calendar": cached.get("calendar", []) if app.state.flags.get("calendar_enabled", True) else [],
+                    "cache": "hit", "cache_backend": app.state.cache.mode}
         observations, unavailable = app.state.providers.observe(query, demo=True)
         app.state.metrics["provider_calls"] += sum(not item.cached for item in observations) + len(unavailable)
         app.state.metrics["provider_failures"] += len(unavailable)
@@ -141,7 +190,8 @@ def create_app(database_url=None):
         result = {"demo": True, "bookable": False, "source": "fixture", "retrieved_at": now,
                   "cache_ttl_seconds": app.state.cache.ttl, "total_matches": count,
                   "truncated": count > len(trips), "trips": [t.model_dump(mode="json") for t in trips],
-                  "calendar": [{"date": day.isoformat(), **data} for day, data in days.items()],
+                  "calendar": ([{"date": day.isoformat(), **data} for day, data in days.items()]
+                               if app.state.flags.get("calendar_enabled", True) else []),
                   "provider_status": [{"source": item.source, "fetched_at": item.fetched_at,
                                        "expires_at": item.expires_at} for item in observations],
                   "unavailable_sources": unavailable,
@@ -183,6 +233,8 @@ def create_app(database_url=None):
         valid = password_valid(credentials.password, user.password if user else password_hash("dummy-password"))
         if not user or not valid:
             raise HTTPException(401, "Invalid username or password")
+        if not user.active:
+            raise HTTPException(403, "Account is disabled")
         return issue_session(user, db, response)
 
     @app.get("/api/auth/me")
@@ -232,6 +284,7 @@ def create_app(database_url=None):
     def remove_wish(wish_id: str, session=Depends(current_user), db=Depends(db_session)):
         wish = owned(wish_id, session, db)
         db.execute(delete(AlertEvent).where(AlertEvent.wish_id == wish_id))
+        db.execute(delete(DeliveryJob).where(DeliveryJob.wish_id == wish_id))
         db.delete(wish)
         db.commit()
 
@@ -253,6 +306,127 @@ def create_app(database_url=None):
         return {"enabled": cipher() is not None, "configured": channel is not None,
                 "status": channel.status if channel else None,
                 "cooldown_minutes": channel.cooldown_minutes if channel else 30}
+
+    @app.get("/api/notification-preferences")
+    def notification_preferences(session=Depends(current_user), db=Depends(db_session)):
+        pref = db.get(NotificationPreference, session.user_id)
+        channels_row = db.get(RuntimeSetting, "notification_channels")
+        channels = channels_row.value if channels_row else {}
+        subs = db.scalar(select(func.count(PushSubscription.id)).where(
+            PushSubscription.user_id == session.user_id))
+        return {"email_address": pref.email_address if pref else None,
+                "email_enabled": pref.email_enabled if pref else False,
+                "push_enabled": pref.push_enabled if pref else False,
+                "timezone": pref.timezone if pref else "America/Chicago",
+                "quiet_start": pref.quiet_start if pref else 22,
+                "quiet_end": pref.quiet_end if pref else 8,
+                "cooldown_minutes": pref.cooldown_minutes if pref else 30,
+                "push_subscribed": bool(subs), "push_count": subs or 0,
+                "email_ready": bool(channels.get("email") and email_ready()),
+                "push_ready": bool(channels.get("browser_push") and push_ready()),
+                "push_public_key": os.getenv("WEBPUSH_PUBLIC_KEY")
+                if channels.get("browser_push") and push_ready() else None}
+
+    @app.put("/api/notification-preferences")
+    def save_notification_preferences(settings: NotificationPreferencesInput,
+                                      session=Depends(current_user), db=Depends(db_session)):
+        channels_row = db.get(RuntimeSetting, "notification_channels")
+        channels = channels_row.value if channels_row else {}
+        if settings.email_enabled and not (channels.get("email") and email_ready()):
+            raise HTTPException(409, "Email delivery is not configured by the operator")
+        if settings.push_enabled and not (channels.get("browser_push") and push_ready()):
+            raise HTTPException(409, "Browser push is not configured by the operator")
+        if settings.push_enabled and not db.scalar(select(PushSubscription.id).where(
+                PushSubscription.user_id == session.user_id).limit(1)):
+            raise HTTPException(409, "Enable a browser subscription before opting in")
+        pref = db.get(NotificationPreference, session.user_id, with_for_update=True)
+        if pref is None:
+            pref = NotificationPreference(user_id=session.user_id)
+            db.add(pref)
+        for name, value in settings.model_dump().items():
+            setattr(pref, name, value)
+        db.commit()
+        return {"email_enabled": pref.email_enabled, "push_enabled": pref.push_enabled,
+                "quiet_start": pref.quiet_start, "quiet_end": pref.quiet_end,
+                "cooldown_minutes": pref.cooldown_minutes}
+
+    @app.post("/api/notifications/push-subscription", status_code=201)
+    def save_push_subscription(subscription: PushSubscriptionInput,
+                               session=Depends(current_user), db=Depends(db_session)):
+        if not push_ready():
+            raise HTTPException(503, "Browser push is not configured by the operator")
+        try:
+            encrypted = secret_cipher("NOTIFICATION_ENCRYPTION_KEY_FILE").encrypt(
+                json.dumps(subscription.model_dump(), separators=(",", ":")).encode()).decode()
+        except Exception:
+            raise HTTPException(503, "Subscription encryption is unavailable") from None
+        ident = hashlib.sha256(subscription.endpoint.encode()).hexdigest()
+        existing = db.get(PushSubscription, ident, with_for_update=True)
+        if existing and existing.user_id != session.user_id:
+            raise HTTPException(409, "Subscription already belongs to another account")
+        if existing is None:
+            existing = PushSubscription(id=ident, user_id=session.user_id, ciphertext=encrypted,
+                                        created_at=datetime.now(UTC).isoformat())
+            db.add(existing)
+        else:
+            existing.ciphertext = encrypted
+            existing.created_at = datetime.now(UTC).isoformat()
+        db.commit()
+        return {"configured": True}
+
+    @app.delete("/api/notifications/push-subscription", status_code=204)
+    def remove_push_subscriptions(session=Depends(current_user), db=Depends(db_session)):
+        db.execute(delete(PushSubscription).where(PushSubscription.user_id == session.user_id))
+        pref = db.get(NotificationPreference, session.user_id, with_for_update=True)
+        if pref:
+            pref.push_enabled = False
+        db.commit()
+
+    @app.get("/api/notifications/history")
+    def notification_history(session=Depends(current_user), db=Depends(db_session)):
+        rows = db.scalars(select(DeliveryJob).where(DeliveryJob.user_id == session.user_id)
+                          .order_by(DeliveryJob.created_at.desc()).limit(30)).all()
+        discord_rows = db.scalars(select(DiscordJob).where(DiscordJob.user_id == session.user_id)
+                                  .order_by(DiscordJob.created.desc()).limit(30)).all()
+        return {"items": [{"channel": row.channel, "status": row.status,
+                           "created_at": row.created_at, "failure_code": row.failure_code}
+                          for row in rows] +
+                         [{"channel": "discord", "status": row.state,
+                           "created_at": datetime.fromtimestamp(row.created, UTC).isoformat(),
+                           "failure_code": None} for row in discord_rows]}
+
+    @app.post("/api/notifications/{channel}/test", status_code=202)
+    def test_notification(channel: str, session=Depends(current_user), db=Depends(db_session)):
+        if channel not in {"email", "browser_push"}:
+            raise HTTPException(404, "Notification channel not found")
+        pref = db.get(NotificationPreference, session.user_id)
+        global_row = db.get(RuntimeSetting, "notification_channels")
+        globally_enabled = bool(global_row and global_row.value.get(channel))
+        opted = bool(pref and (pref.email_enabled if channel == "email" else pref.push_enabled))
+        if not globally_enabled or not opted or not runtime_channel_ready(channel):
+            raise HTTPException(409, "Operator configuration and personal opt-in are both required")
+        now = datetime.now(UTC)
+        if pref and now.timestamp() - (pref.last_email_delivery if channel == "email"
+                                      else pref.last_push_delivery) < 60:
+            raise HTTPException(429, "Wait one minute between test notifications")
+        ident = uuid4().hex
+        db.add(DeliveryJob(id=ident, user_id=session.user_id, wish_id=None, channel=channel,
+                           event_key=ident, subject="FareWander demo notification test",
+                           content="FareWander DEMO notification test. This is synthetic and not a fare.",
+                           created_at=now.isoformat(), status="pending"))
+        pending_scan = db.scalar(select(ScanRun.id).where(ScanRun.status.in_(["queued", "running"]))
+                                 .order_by(ScanRun.requested_at).limit(1))
+        if pending_scan is None:
+            scan_id = uuid4().hex
+            db.add(ScanRun(id=scan_id, origin="manual", status="queued", requested_at=now.isoformat(),
+                           scanned=0, queued=1, sent=0))
+        db.commit()
+        try:
+            if app.state.cache.redis:
+                app.state.cache.redis.rpush("farewander:scan:requests", "notification")
+        except Exception:
+            pass
+        return {"status": "queued"}
 
     @app.put("/api/discord", status_code=204)
     def save_discord(settings: DiscordSettings, session=Depends(current_user), db=Depends(db_session)):
@@ -303,6 +477,9 @@ def create_app(database_url=None):
         db.execute(delete(Session).where(Session.user_id == session.user_id))
         db.execute(delete(DiscordJob).where(DiscordJob.user_id == session.user_id))
         db.execute(delete(DiscordChannel).where(DiscordChannel.user_id == session.user_id))
+        db.execute(delete(DeliveryJob).where(DeliveryJob.user_id == session.user_id))
+        db.execute(delete(PushSubscription).where(PushSubscription.user_id == session.user_id))
+        db.execute(delete(NotificationPreference).where(NotificationPreference.user_id == session.user_id))
         db.execute(delete(User).where(User.id == session.user_id))
         db.commit()
         response.delete_cookie("fw_session", path="/api")
@@ -317,7 +494,223 @@ def create_app(database_url=None):
                 "retention": {"sessions_days": 7, "outbox_days": 30},
                 "limitations": ["No live provider", "Single-worker API rate limits"]}
 
+    @app.get("/api/admin/dashboard", dependencies=[Depends(admin)])
+    def admin_dashboard(db=Depends(db_session)):
+        schedule_row = db.get(RuntimeSetting, "schedule")
+        schedule_data = schedule_row.value if schedule_row else {
+            "interval_seconds": 1800, "max_wishes_per_run": 30, "history_days": 30}
+        flag_row = db.get(RuntimeSetting, "flags")
+        flags = flag_row.value if flag_row else {"maintenance": False, "calendar_enabled": True}
+        channels_row = db.get(RuntimeSetting, "notification_channels")
+        channels = channels_row.value if channels_row else {"discord": False, "email": False, "browser_push": False}
+        users = db.scalars(select(User).order_by(User.username).limit(100)).all()
+        runs = db.scalars(select(ScanRun).order_by(ScanRun.requested_at.desc()).limit(20)).all()
+        worker = db.get(WorkerState, "main")
+        providers = db.scalars(select(ProviderConfig).order_by(ProviderConfig.name).limit(50)).all()
+        counts = {"users": db.scalar(select(func.count(User.id))),
+                  "active_users": db.scalar(select(func.count(User.id)).where(User.active.is_(True))),
+                  "wishes": db.scalar(select(func.count(Wish.id))),
+                  "observations": db.scalar(select(func.count(FareObservation.id))),
+                  "changes": db.scalar(select(func.count(FareChange.id))),
+                  "discord_pending": db.scalar(select(func.count(DiscordJob.id)).where(DiscordJob.state == "pending")),
+                  "delivery_pending": db.scalar(select(func.count(DeliveryJob.id)).where(DeliveryJob.status == "pending")),
+                  "delivery_failed": db.scalar(select(func.count(DeliveryJob.id)).where(DeliveryJob.status == "failed"))}
+        try:
+            if engine.dialect.name == "postgresql":
+                counts["database_bytes"] = db.scalar(select(func.pg_database_size(func.current_database())))
+        except Exception:
+            counts["database_bytes"] = None
+        rss = None
+        try:
+            rss_line = next(line for line in open("/proc/self/status") if line.startswith("VmRSS:"))
+            rss = int(rss_line.split()[1]) * 1024
+        except (OSError, StopIteration, ValueError):
+            pass
+        cgroup_memory = None
+        try:
+            cgroup_memory = int(open("/sys/fs/cgroup/memory.current").read())
+        except (OSError, ValueError):
+            pass
+        cpu_limit = None
+        try:
+            quota, period = open("/sys/fs/cgroup/cpu.max").read().split()
+            cpu_limit = os.cpu_count() if quota == "max" else round(int(quota) / int(period), 2)
+        except (OSError, ValueError, ZeroDivisionError):
+            pass
+        audit_rows = db.scalars(select(AdminAudit).order_by(AdminAudit.created_at.desc()).limit(30)).all()
+        deliveries = db.scalars(select(DeliveryJob).order_by(DeliveryJob.created_at.desc()).limit(30)).all()
+        discord_deliveries = db.scalars(select(DiscordJob).order_by(DiscordJob.created.desc()).limit(30)).all()
+        return {
+            "version": os.getenv("APP_VERSION", "0.1.0"),
+            "deployment": os.getenv("DEPLOYMENT_SHA", "unknown"),
+            "uptime_seconds": max(0, int(time.time() - app.state.started_at)),
+            "resources": {"process_rss_bytes": rss, "process_cpu_seconds": round(
+                              resource.getrusage(resource.RUSAGE_SELF).ru_utime +
+                              resource.getrusage(resource.RUSAGE_SELF).ru_stime, 2),
+                          "container_cpu_limit_cores": cpu_limit,
+                          "container_memory_current_bytes": cgroup_memory,
+                          "container_memory_limit_bytes": _read_int("/sys/fs/cgroup/memory.max"),
+                          "root_disk_free_bytes": shutil.disk_usage("/").free},
+            "metrics": {**app.state.metrics, "cache_hits": app.state.cache.hits,
+                        "cache_mode": app.state.cache.mode, "provider_health": app.state.providers.health()},
+            "users": [{"id": u.id, "username": u.username, "role": u.role, "active": u.active} for u in users],
+            "providers": [provider_public(p) for p in providers],
+            "provider_candidates": [{"kind": k, "capabilities": sorted(v)} for k, v in
+                                    sorted(PROVIDER_CAPABILITIES.items())],
+            "schedule": schedule_data,
+            "scan_runs": [{"id": run.id, "origin": run.origin, "status": run.status,
+                           "requested_at": run.requested_at, "started_at": run.started_at,
+                           "finished_at": run.finished_at, "scanned": run.scanned,
+                           "queued": run.queued, "sent": run.sent, "error_type": run.error_type}
+                          for run in runs],
+            "worker": None if not worker else {"status": worker.status, "started_at": worker.started_at,
+                                               "heartbeat_at": worker.heartbeat_at,
+                                               "last_success_at": worker.last_success_at},
+            "notifications": {"channels": channels,
+                              "ready": {name: runtime_channel_ready(name) for name in
+                                        ("discord", "email", "browser_push")}},
+            "notification_history": [
+                {"id": item.id, "channel": item.channel, "status": item.status,
+                 "created_at": item.created_at, "failure_code": item.failure_code}
+                for item in deliveries] + [
+                {"id": item.id, "channel": "discord", "status": item.state,
+                 "created_at": datetime.fromtimestamp(item.created, UTC).isoformat(), "failure_code": None}
+                for item in discord_deliveries],
+            "counts": counts,
+            "flags": flags,
+            "audit": [{"id": item.id, "actor": item.actor, "action": item.action,
+                       "target": item.target, "detail": item.detail, "created_at": item.created_at}
+                      for item in audit_rows],
+            "live_provider_enabled": False,
+        }
+
+    @app.patch("/api/admin/users/{user_id}", dependencies=[Depends(admin)])
+    def update_user(user_id: str, update: UserUpdate, db=Depends(db_session)):
+        user = db.get(User, user_id, with_for_update=True)
+        if not user:
+            raise HTTPException(404, "Account not found")
+        if update.active is not None:
+            user.active = update.active
+        if update.role is not None:
+            user.role = update.role
+        audit(db, "user.updated", user.id, {"active": user.active, "role": user.role})
+        db.commit()
+        return {"id": user.id, "username": user.username, "role": user.role, "active": user.active}
+
+    @app.post("/api/admin/providers", dependencies=[Depends(admin)], status_code=201)
+    def save_provider(input: ProviderInput, db=Depends(db_session)):
+        if input.enabled:
+            raise HTTPException(409, "No authorized runtime adapter is installed; provider remains disabled")
+        existing = db.scalar(select(ProviderConfig).where(ProviderConfig.name == input.name))
+        if existing is None and db.scalar(select(func.count(ProviderConfig.id))) >= 50:
+            raise HTTPException(409, "Provider configuration limit reached")
+        if existing is None:
+            row = ProviderConfig(id=uuid4().hex, name=input.name, kind=input.kind,
+                                 capabilities=input.capabilities,
+                                 limits={"requests_per_minute": input.requests_per_minute,
+                                         "ttl_seconds": input.ttl_seconds}, options=input.options,
+                                 credential_ciphertext=None, enabled=False,
+                                 approved_by=input.authorization_reference,
+                                 updated_at=datetime.now(UTC).isoformat())
+            db.add(row)
+        else:
+            row = existing
+            row.kind, row.capabilities = input.kind, input.capabilities
+            row.limits = {"requests_per_minute": input.requests_per_minute, "ttl_seconds": input.ttl_seconds}
+            row.options, row.enabled = input.options, False
+            row.approved_by, row.updated_at = input.authorization_reference, datetime.now(UTC).isoformat()
+        if input.credential is not None:
+            raw = input.credential.get_secret_value()
+            if raw:
+                try:
+                    row.credential_ciphertext = encrypt_provider_credential(raw)
+                except RuntimeError as exc:
+                    raise HTTPException(503, str(exc)) from None
+        audit(db, "provider.configured", input.name,
+              {"kind": input.kind, "capabilities": input.capabilities, "enabled": False,
+               "credential_configured": bool(row.credential_ciphertext)})
+        db.commit()
+        return provider_public(row)
+
+    @app.delete("/api/admin/providers/{provider_id}", dependencies=[Depends(admin)], status_code=204)
+    def remove_provider(provider_id: str, db=Depends(db_session)):
+        row = db.get(ProviderConfig, provider_id)
+        if not row:
+            raise HTTPException(404, "Provider configuration not found")
+        audit(db, "provider.removed", row.name, {"kind": row.kind})
+        db.delete(row)
+        db.commit()
+
+    @app.put("/api/admin/schedule", dependencies=[Depends(admin)])
+    def update_schedule(settings: ScheduleUpdate, db=Depends(db_session)):
+        value = settings.model_dump()
+        save_setting(db, "schedule", value)
+        audit(db, "schedule.updated", "scheduler", value)
+        db.commit()
+        return value
+
+    @app.get("/api/admin/scans", dependencies=[Depends(admin)])
+    def scan_history(db=Depends(db_session)):
+        rows = db.scalars(select(ScanRun).order_by(ScanRun.requested_at.desc()).limit(50)).all()
+        return [{"id": r.id, "origin": r.origin, "status": r.status,
+                 "requested_at": r.requested_at, "started_at": r.started_at,
+                 "finished_at": r.finished_at, "scanned": r.scanned,
+                 "queued": r.queued, "sent": r.sent, "error_type": r.error_type} for r in rows]
+
+    @app.post("/api/admin/scans", dependencies=[Depends(admin)], status_code=202)
+    def request_scan(db=Depends(db_session)):
+        pending = db.scalar(select(func.count(ScanRun.id)).where(ScanRun.status.in_(["queued", "running"])))
+        if pending:
+            raise HTTPException(429, "A scan is already queued or running")
+        row = ScanRun(id=uuid4().hex, origin="manual", status="queued",
+                      requested_at=datetime.now(UTC).isoformat(), scanned=0, queued=0, sent=0)
+        db.add(row)
+        audit(db, "scan.requested", row.id, {"origin": "manual"})
+        db.commit()
+        try:
+            if app.state.cache.redis:
+                app.state.cache.redis.rpush("farewander:scan:requests", row.id)
+        except Exception:
+            # Worker also checks the bounded DB queue when Redis is unavailable.
+            pass
+        return {"id": row.id, "status": row.status, "message": "Queued for the private worker."}
+
+    @app.put("/api/admin/flags", dependencies=[Depends(admin)])
+    def update_flags(flags: FlagsUpdate, db=Depends(db_session)):
+        value = flags.model_dump()
+        save_setting(db, "flags", value)
+        app.state.flags, app.state.maintenance = value, flags.maintenance
+        audit(db, "flags.updated", "runtime", value)
+        db.commit()
+        return value
+
+    @app.put("/api/admin/notifications", dependencies=[Depends(admin)])
+    def update_notification_channels(update: ChannelFlagsUpdate, db=Depends(db_session)):
+        for channel, requested in update.model_dump().items():
+            if requested and (not runtime_channel_ready(channel)
+                              or os.getenv("NOTIFICATION_EGRESS_ENABLED", "false").lower() != "true"):
+                raise HTTPException(409, f"{channel} needs its protected key/configuration and explicit egress overlay")
+        value = update.model_dump()
+        save_setting(db, "notification_channels", value)
+        audit(db, "notifications.updated", "global", value)
+        db.commit()
+        return {"channels": value, "ready": {c: runtime_channel_ready(c) for c in value}}
+
+    @app.get("/api/admin/audit", dependencies=[Depends(admin)])
+    def audit_history(db=Depends(db_session)):
+        rows = db.scalars(select(AdminAudit).order_by(AdminAudit.created_at.desc()).limit(100)).all()
+        return [{"id": row.id, "actor": row.actor, "action": row.action, "target": row.target,
+                 "detail": row.detail, "created_at": row.created_at} for row in rows]
+
     return app
+
+
+def _read_int(path):
+    try:
+        raw = open(path).read().strip()
+        return None if raw == "max" else int(raw)
+    except (OSError, ValueError):
+        return None
 
 
 app = create_app()

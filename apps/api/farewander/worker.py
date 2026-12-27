@@ -2,11 +2,11 @@
 import argparse
 import json
 import os
-import random
 import time
 from datetime import UTC, datetime, timedelta
 from sqlalchemy import delete, func, select
 from .cache import SearchCache
+from .delivery import drain_deliveries, queue_for_wish
 from .discord import cipher, drain, schedule, trip_message
 from .history import record_observation, scope_key, trim_history
 from .matching import ranked_trips
@@ -14,22 +14,39 @@ from .provider_pool import Capabilities, ProviderPool, Source
 from .models import WishInput
 from .notifications import enqueue, preview
 from .providers import FixtureProvider
-from .storage import AlertEvent, DiscordChannel, Session, Wish, make_database
+from .storage import AlertEvent, DiscordChannel, RuntimeSetting, ScanRun, Session, Wish, WorkerState, make_database
 
 
-def run_once(sessions, now=None, pool=None):
+def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, history_days=30):
     now = now or datetime.now(UTC)
     scanned = queued = 0
     with sessions() as db:
+        run = db.get(ScanRun, scan_id, with_for_update=True) if scan_id else None
+        if run:
+            run.status, run.started_at = "running", now.isoformat()
+        worker = db.get(WorkerState, "main", with_for_update=True)
+        if worker:
+            worker.heartbeat_at, worker.status = now.isoformat(), "running"
+        else:
+            worker = WorkerState(id="main", started_at=now.isoformat(), heartbeat_at=now.isoformat(),
+                                 last_success_at=None, status="running")
+            db.add(worker)
+        settings_row = db.get(RuntimeSetting, "schedule")
+        schedule_config = settings_row.value if settings_row else {}
+        max_wishes = min(30, max(1, int(schedule_config.get("max_wishes_per_run", max_wishes))))
+        history_days = min(90, max(1, int(schedule_config.get(
+            "history_days", os.getenv("FARE_HISTORY_DAYS", str(history_days))))))
+        channels_row = db.get(RuntimeSetting, "notification_channels")
+        channels = channels_row.value if channels_row else {}
         db.execute(delete(Session).where(Session.expires < int(now.timestamp())))
         db.execute(delete(AlertEvent).where(AlertEvent.created_at < (now - timedelta(days=30)).isoformat()))
         db.commit()
         # Stable rotation avoids starving wishes beyond the per-run budget.
         count = db.scalar(select(func.count(Wish.id)))
-        start = (int(now.timestamp()) // 1800 * 30) % count if count else 0
-        wishes = list(db.scalars(select(Wish).order_by(Wish.id).offset(start).limit(30)))
-        if count > 30 and len(wishes) < 30:
-            wishes += list(db.scalars(select(Wish).order_by(Wish.id).limit(30 - len(wishes))))
+        start = (int(now.timestamp()) // 1800 * max_wishes) % count if count else 0
+        wishes = list(db.scalars(select(Wish).order_by(Wish.id).offset(start).limit(max_wishes)))
+        if count > max_wishes and len(wishes) < max_wishes:
+            wishes += list(db.scalars(select(Wish).order_by(Wish.id).limit(max_wishes - len(wishes))))
         matches = {}
         recorded = set()
         if pool is None:
@@ -51,19 +68,28 @@ def run_once(sessions, now=None, pool=None):
                         record_observation(db, query, observation)
                         recorded.add(snapshot)
                         if len(recorded) % 4 == 0:
-                            trim_history(db, now)
+                            trim_history(db, now, history_days)
                 matches[key], _ = ranked_trips(query, [q for obs in observations for q in obs.quotes],
                                                limit=3, known_price_only=True)
             for trip in matches[key]:
                 if enqueue(db, wish, trip, now):
                     queued += 1
-                    if parsed.alerts.discord and cipher() is not None:
+                    if channels.get("discord", False) and parsed.alerts.discord and cipher() is not None:
                         channel = db.get(DiscordChannel, wish.user_id, with_for_update=True)
                         if channel:
                             schedule(db, channel, now, trip_message(preview(trip)), wish_id=wish.id,
                                      ident=f"{wish.id}:{trip.id}:{trip.total_cents}")
-        trim_history(db, now)
-        sent = drain(db, now)
+                    queued += queue_for_wish(db, wish, trip, now, channels)
+        trim_history(db, now, history_days)
+        sent = drain(db, now) if channels.get("discord", False) else 0
+        sent += drain_deliveries(db, now)
+        finished = datetime.now(UTC).isoformat()
+        if run:
+            run.status, run.finished_at = "succeeded", finished
+            run.scanned, run.queued, run.sent = scanned, queued, sent
+        worker.heartbeat_at, worker.last_success_at, worker.status = finished, finished, "healthy"
+        db.execute(delete(ScanRun).where(ScanRun.requested_at < (now - timedelta(days=30)).isoformat()))
+        db.commit()
     return {"event": "fixture_scan", "demo": True, "scanned": scanned, "queued": queued, "sent": sent}
 
 
@@ -72,28 +98,72 @@ def main():
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
     _, sessions = make_database()
+    cache = SearchCache(os.getenv("REDIS_URL"))
+    pool = ProviderPool(cache, [
+        Source(FixtureProvider(), Capabilities(frozenset({"pass", "paid"}), True, 0, 120, True))
+    ])
     failures = 0
+    next_scan = time.monotonic()
     while True:
+        requested_id = None
         try:
-            print(json.dumps(run_once(sessions)), flush=True)
+            with sessions() as db:
+                requested = db.scalar(select(ScanRun).where(ScanRun.status == "queued")
+                                      .order_by(ScanRun.requested_at).limit(1))
+                if requested:
+                    requested_id = requested.id
+            now_mono = time.monotonic()
+            if requested_id is None and now_mono < next_scan:
+                remaining = max(1, int(next_scan - now_mono))
+                if cache.redis:
+                    cache.redis.blpop("farewander:scan:requests", timeout=min(30, remaining))
+                else:
+                    time.sleep(min(30, remaining))
+                with sessions() as db:
+                    requested = db.scalar(select(ScanRun).where(ScanRun.status == "queued")
+                                          .order_by(ScanRun.requested_at).limit(1))
+                    if requested:
+                        requested_id = requested.id
+                    worker = db.get(WorkerState, "main", with_for_update=True)
+                    if worker:
+                        worker.heartbeat_at = datetime.now(UTC).isoformat()
+                        db.commit()
+                if requested_id is None and time.monotonic() < next_scan:
+                    continue
+            if requested_id is None:
+                timestamp = datetime.now(UTC).isoformat()
+                ident = os.urandom(16).hex()
+                with sessions() as db:
+                    db.add(ScanRun(id=ident, origin="scheduled", status="queued", requested_at=timestamp,
+                                   scanned=0, queued=0, sent=0))
+                    db.commit()
+                requested_id = ident
+            result = run_once(sessions, pool=pool, scan_id=requested_id)
+            print(json.dumps(result), flush=True)
             failures = 0
+            with sessions() as db:
+                settings = db.get(RuntimeSetting, "schedule")
+                interval = int((settings.value if settings else {}).get("interval_seconds", 1800))
+            next_scan = time.monotonic() + min(86400, max(300, interval))
         except Exception:
+            if requested_id:
+                try:
+                    with sessions() as db:
+                        run = db.get(ScanRun, requested_id, with_for_update=True)
+                        if run:
+                            run.status, run.finished_at, run.error_type = "failed", datetime.now(UTC).isoformat(), "ScanError"
+                        worker = db.get(WorkerState, "main", with_for_update=True)
+                        if worker:
+                            worker.status, worker.heartbeat_at = "failed", datetime.now(UTC).isoformat()
+                        db.commit()
+                except Exception:
+                    pass
             print(json.dumps({"event": "fixture_scan_failed", "sent": 0}), flush=True)
             failures += 1
             if args.once:
                 raise SystemExit(1) from None
         if args.once:
             break
-        delay = min(7200, 1800 * (2 ** min(failures, 2))) + random.uniform(0, 60)
-        deadline = time.monotonic() + delay
-        while cipher() is not None and time.monotonic() < deadline:
-            time.sleep(min(20, max(0, deadline - time.monotonic())))
-            try:
-                with sessions() as db:
-                    drain(db, datetime.now(UTC))
-            except Exception:
-                print(json.dumps({"event": "discord_queue_failed"}), flush=True)
-        time.sleep(max(0, deadline - time.monotonic()))
 
 
 if __name__ == "__main__":

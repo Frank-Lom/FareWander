@@ -57,8 +57,8 @@ def change(db, row, seen, price, available):
                       old_cents=row.current_cents, new_cents=price, available=available))
 
 
-def trim_history(db, now):
-    days = min(90, max(1, int(os.getenv("FARE_HISTORY_DAYS", "30"))))
+def trim_history(db, now, days_override=None):
+    days = min(90, max(1, int(days_override or os.getenv("FARE_HISTORY_DAYS", "30"))))
     cutoff = (now - timedelta(days=days)).isoformat()
     for table, timestamp, maximum in ((FareObservation, FareObservation.checked_at, 20000),
                                        (FareChange, FareChange.changed_at, 40000)):

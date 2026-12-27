@@ -1,0 +1,16 @@
+# Round 4 checkpoint
+
+Updated: 2026-12-28
+
+- Base: clean `/srv/farewander` `main` at `e6aa2fda0aafdda663a8e8a3c466f2a193c97022`; Round 3 is deployed and green. Read `docs/ROUND3_REPORT.md` and `docs/PROJECT_SPEC.md` before resuming.
+- Existing capabilities to preserve: fixture-only provider pool, calendar/history, flexible returns, wishes, opt-in encrypted Discord, API bearer diagnostics. No paid API calls, external notification delivery, or ingress/TLS changes authorized.
+- Round 4 goal: implement admin APIs/UI, provider onboarding config/validation (credentials encrypted; live activation gated), scheduling/worker/notification/storage diagnostics, role/account management, audit logs, flags/maintenance mode; email/push opt-in adapters disabled by default; improve landing/search/calendar/cards/countdown/official booking links while retaining demo labeling.
+- Providers already reviewed in `docs/DATA_SOURCES.md`; only investigate materially different schedule-only/paid inventory supplier candidates, no subscriptions or contacts.
+- New Round 4 research found OAG's official schedules API with free access options; documented as schedule-only in `docs/PROVIDER_ONBOARDING.md` (seat capacity is not sellable inventory). Do not add a credential or activate it.
+- Implemented additive migration `0003`, encryption-redacted provider configuration, bearer-protected admin APIs/dashboard, user role/status management, schedule/scan history/manual scans, worker/provider/notification/resource metrics, audit logs, maintenance/calendar flags and retention settings. Provider activation remains blocked without an authorized runtime adapter.
+- Added email SMTP and browser push transports behind explicit operator egress/channel settings and per-user/per-wish opt-in. Push endpoints are host-allowlisted, subscription details are encrypted, and delivery is bounded with quiet hours, cooldown, duplicate suppression and delivery history. External delivery is still off in the standard Compose profile.
+- Added admin and notification settings UI, responsive operational layouts, browser service worker, GoWild standard booking-window guide and official Frontier rules link. Demo/provenance labels remain explicit. OAG schedules-only onboarding candidate and owner checklist are documented in `docs/PROVIDER_ONBOARDING.md`.
+- Updated development/production integration setup. The optional `compose.integrations.yaml` mounts secrets read-only and gives worker-only egress; it is not part of the standard deploy command. TLS, DNS, firewall and Nginx files are untouched.
+- Local API verification before the latest small flag/ready checks: Ruff passed; `45 passed, 1 skipped`. CI must validate the web build, PostgreSQL migration/restore, Compose and dependency audits. Deployment is not authorized until CI is green.
+- Initial VPS sample to refresh before deployment: 2 vCPU, 1,973 MiB RAM; Round 3 post-deploy ~716 MiB available, 16 GiB disk available. Keep one worker, serial builds, no browser installation on VPS.
+- Next: run migrations/tests, web typecheck/build/browser tests and Compose validation; correct failures; update this checkpoint and `docs/ROUND4_REPORT.md`; commit and push; wait for green CI; audit production resources and deploy without touching ingress; verify health; record resource and limitation findings.

@@ -146,3 +146,50 @@ date window. Alternate returns are opt-in for known airport groups and
 require three hours of additional transfer time. Ground costs are unknown,
 so those itineraries are excluded from budget-constrained searches and
 automated price alerts.
+
+## Round 4 private operations and notification integrations
+
+The owner console is available at `/admin`. It accepts the out-of-band
+`ADMIN_TOKEN` as a bearer token and retains it only in page memory. The API
+does not expose saved provider credentials, and no application container gets
+the Docker socket or host access. User role changes, provider configuration,
+schedule changes, scan requests, channel switches and feature flags are
+audited. Provider records are validated and disabled; activation returns a
+conflict until an authorized runtime adapter exists. See
+[`PROVIDER_ONBOARDING.md`](PROVIDER_ONBOARDING.md) before requesting any
+provider access. Schedules are not availability.
+
+Email and browser push are opt-in per account and per dream trip. Quiet hours,
+cooldown, deduplication and bounded at-most-once queues apply. Delivery is off
+by default and needs both the explicit Compose integration overlay and an
+owner channel switch. In production, create `/etc/farewander/integration-secrets`
+outside the repository with owner `root:10001`, directory mode `0750`, and
+files owned by `root:10001` with mode `0440`. Place `data.key`,
+`smtp-password`, and `webpush-private.pem` there. Generate `data.key` once
+with the installed Python cryptography package and keep it in the normal
+secret recovery plan. Supply non-secret SMTP and Web Push settings through
+`/etc/farewander/production.env`; never put them in Git. Set
+`FAREWANDER_SECRET_DIR=/etc/farewander/integration-secrets` in that external
+environment file. Then validate the fully resolved configuration without
+printing it:
+
+```sh
+docker compose --project-name farewander-production \
+  --env-file /etc/farewander/production.env \
+  -f compose.yaml -f compose.production.yaml -f compose.integrations.yaml config --quiet
+```
+
+Only after separate owner approval, the operator may deploy with that same
+file list. `compose.integrations.yaml` adds outbound networking only to the
+private worker. It is intentionally absent from the standard deploy command.
+The operator then enables a channel in `/admin`; each user separately opts in
+and verifies their address/subscription. Discord uses the same protected data
+key for webhook encryption. Its test sends a real, clearly labeled demo
+message, so use only a controlled destination. Do not enable paid provider
+usage or outbound notifications as part of routine deployment.
+
+Workers read the database schedule and retain fare history for its configured
+1–90 day window. Scan/delivery history is trimmed to 30 days; administrative
+audit rows are bounded at 10,000. Dashboard storage figures are estimates from
+PostgreSQL and the API container; check host and Docker metrics for the
+production baseline. Round 4 adds the additive Alembic migration `0003`.

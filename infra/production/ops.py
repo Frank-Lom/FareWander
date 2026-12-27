@@ -247,7 +247,9 @@ def install_certificate(cert, key):
 def compose(release, *args, capture=False):
     # Use a clean environment for interpolation. Inherited DB secrets, Docker
     # contexts and Compose overrides must not silently change the deployment.
+    deployment_sha = run("git", "-C", str(release), "rev-parse", "--short=12", "HEAD", capture=True).strip()
     command = ["/usr/bin/env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "DOCKER_HOST=unix:///var/run/docker.sock",
+               f"DEPLOYMENT_SHA={deployment_sha}",
                "docker", "compose", "--parallel", "1", "--project-name", "farewander-production",
                "--env-file", str(ENV), "-f", str(release / "compose.yaml"),
                "-f", str(release / "compose.production.yaml")]

@@ -36,7 +36,7 @@ jobs:
           docker exec "$PG_CONTAINER" pg_dump -U farewander -d farewander -Fc > /tmp/farewander.dump
           docker exec "$PG_CONTAINER" createdb -U farewander farewander_restore_test
           docker exec -i "$PG_CONTAINER" pg_restore -U farewander -d farewander_restore_test --no-owner < /tmp/farewander.dump
-          test "$(docker exec "$PG_CONTAINER" psql -U farewander -d farewander_restore_test -Atc 'select version_num from alembic_version')" = 0002
+          test "$(docker exec "$PG_CONTAINER" psql -U farewander -d farewander_restore_test -Atc 'select version_num from alembic_version')" = 0003
       - run: pip-audit -r apps/api/requirements.lock --progress-spinner off
   web:
     runs-on: ubuntu-latest

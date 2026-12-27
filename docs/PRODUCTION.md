@@ -204,6 +204,49 @@ sudo docker compose --project-name farewander-production \
 Production still uses fixtures. A live fare provider requires a separate data
 authorization and validation process.
 
+## Administration and external integrations
+
+The owner-only operations console is at `https://farewander.net/admin` and
+requires the root-managed `ADMIN_TOKEN` from the external production
+environment. The token stays in browser memory. The standard production
+Compose files grant no Docker socket, host access or external network to the
+application containers; database, Redis and worker services remain private.
+The dashboard supports user roles/status, disabled provider configuration,
+scan settings and history, worker health, notification switches/history,
+storage, runtime flags and audit review. Provider activation stays blocked
+until a separately approved runtime adapter is implemented.
+
+Email, browser push and Discord integrations remain disabled unless explicitly
+approved. Their protected files belong under
+`/etc/farewander/integration-secrets` with directory mode `0750` and
+root:10001 ownership, and file mode `0440` with the same ownership. The
+directory is mounted read-only only when the operator chooses
+`compose.integrations.yaml`; that overlay gives outbound networking to the
+worker only. Store SMTP host/from/username, Web Push public key/subject and
+`FAREWANDER_SECRET_DIR` in `/etc/farewander/production.env`. Put the shared
+encryption key, SMTP password and Web Push private key in protected files in
+the directory. Keep all values outside Git. Validate before applying:
+
+```sh
+docker compose --project-name farewander-production \
+  --env-file /etc/farewander/production.env \
+  -f compose.yaml -f compose.production.yaml -f compose.integrations.yaml config --quiet
+```
+
+This overlay is not part of the normal deployment command. Do not enable it or
+switch on a channel without owner approval. After approval, enable only the
+needed channel from `/admin`; users must still opt in individually. Discord
+test messages are real outbound messages marked as demo content. Delivery
+queues use cooldown, quiet-hour and duplicate suppression and do not retry an
+ambiguous send. The standard service footprint and TLS, DNS, firewall and
+Nginx settings remain unchanged by the dashboard or this optional overlay.
+
+The application now requires additive database migration `0003`. Deployment
+must wait for CI to validate that migration and the web build. Refer to
+[`DEVELOPMENT.md`](DEVELOPMENT.md) and
+[`PROVIDER_ONBOARDING.md`](PROVIDER_ONBOARDING.md) for protected setup and
+provider approval boundaries.
+
 ## Production verification and resource baseline
 
 Recorded on 2026-12-27 at 04:31 UTC on the active fixture deployment. These
