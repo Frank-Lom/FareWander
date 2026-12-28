@@ -1,6 +1,6 @@
 import os
 from datetime import UTC, datetime
-from sqlalchemy import JSON, ForeignKey, Integer, String, Text, create_engine
+from sqlalchemy import JSON, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 
@@ -31,6 +31,17 @@ class Wish(Base):
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
     payload: Mapped[dict] = mapped_column(JSON)
     created_at: Mapped[str] = mapped_column(String(40), default=lambda: datetime.now(UTC).isoformat())
+
+
+class UserFareImport(Base):
+    __tablename__ = "user_fare_imports"
+    __table_args__ = (UniqueConstraint("user_id", "payload_hash", name="uq_user_fare_import_hash"),)
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    trip_identity: Mapped[str] = mapped_column(String(64), index=True)
+    payload_hash: Mapped[str] = mapped_column(String(64))
+    payload: Mapped[dict] = mapped_column(JSON)
+    imported_at: Mapped[str] = mapped_column(String(40), index=True)
 
 
 class AlertEvent(Base):

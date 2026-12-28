@@ -24,30 +24,26 @@ from .admin import (PROVIDER_CAPABILITIES, ChannelFlagsUpdate, FlagsUpdate, Noti
                     encrypt_provider_credential, provider_public, runtime_channel_ready, secret_cipher)
 from .discord import DiscordSettings, cipher, protect, schedule
 from .delivery import email_ready, push_ready
+from .fare_imports import FareModelInput, import_hash, normalize_fare_model
 from .matching import ranked_trips
 from .models import AIRPORTS, Search, SearchResponse, WishInput
 from .notifications import preview
-from .providers import FixtureProvider
-from .provider_pool import Capabilities, ProviderPool, Source
+from .runtime_provider import make_provider_pool
 from .security import Credentials, password_hash, password_valid, token_hash
 from .storage import (AdminAudit, AlertEvent, DeliveryJob, DiscordChannel, DiscordJob, FareChange, FareObservation,
                       NotificationPreference, ProviderConfig, PushSubscription, RuntimeSetting, ScanRun,
                       Session, User, Wish, WorkerState, make_database)
+from .storage import UserFareImport
 
 logger = logging.getLogger("farewander")
 
 
 def create_app(database_url=None):
-    if os.getenv("FARE_PROVIDER", "fixture") != "fixture":
-        raise RuntimeError("Only the fixture provider is authorized for this deployment")
-    app = FastAPI(title="FareWander demo API", version="0.1.0", docs_url="/api/docs", openapi_url="/api/openapi.json", redoc_url=None)
+    app = FastAPI(title="FareWander API", version="0.1.0", docs_url="/api/docs", openapi_url="/api/openapi.json", redoc_url=None)
     engine, sessions = make_database(database_url)
     app.state.engine, app.state.sessions = engine, sessions
     app.state.cache = SearchCache(os.getenv("REDIS_URL"))
-    app.state.provider = FixtureProvider()
-    app.state.providers = ProviderPool(app.state.cache, [
-        Source(app.state.provider, Capabilities(frozenset({"pass", "paid"}), True, 0, 120, True))
-    ])
+    app.state.providers, app.state.provider, app.state.demo = make_provider_pool(app.state.cache)
     app.state.metrics = {"searches": 0, "errors": 0, "provider_calls": 0, "provider_failures": 0, "last_success": None}
     app.state.started_at = time.time()
     app.state.maintenance = False
@@ -144,7 +140,10 @@ def create_app(database_url=None):
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "mode": "demo", "live_enabled": False}
+        return {"status": "ok", "mode": "demo" if app.state.demo else "provider_observed",
+                "automated_source_enabled": not app.state.demo,
+                "live_enabled": False,
+                "provider_verified": False, "bookable": False}
 
     @app.get("/api/ready")
     def ready(db=Depends(db_session)):
@@ -164,7 +163,7 @@ def create_app(database_url=None):
         db.execute(select(NotificationPreference.user_id).limit(1))
         db.execute(select(PushSubscription.id).limit(1))
         db.execute(select(DeliveryJob.id).limit(1))
-        return {"status": "ready", "mode": "demo"}
+        return {"status": "ready", "mode": "demo" if app.state.demo else "provider_observed"}
 
     @app.get("/api/airports")
     def airports():
@@ -176,25 +175,30 @@ def create_app(database_url=None):
         if cached is not None:
             return {**cached, "calendar": cached.get("calendar", []) if app.state.flags.get("calendar_enabled", True) else [],
                     "cache": "hit", "cache_backend": app.state.cache.mode}
-        observations, unavailable = app.state.providers.observe(query, demo=True)
+        observations, unavailable = app.state.providers.observe(query, demo=app.state.demo)
         app.state.metrics["provider_calls"] += sum(not item.cached for item in observations) + len(unavailable)
         app.state.metrics["provider_failures"] += len(unavailable)
         if not observations:
-            raise HTTPException(503, "Fixture provider unavailable; retry later")
+            if unavailable:
+                raise HTTPException(503, "Configured provider unavailable or outside its request budget; retry later")
+            raise HTTPException(503, "No provider is configured")
         days = {query.start_date + timedelta(days=i): {"matches": 0, "complete": 0,
-                "pass_matches": 0, "prices": {}}
+                "pass_matches": 0, "prices": {}, "award_miles": {}}
                 for i in range((query.end_date - query.start_date).days + 1)}
         trips, count = ranked_trips(query, [q for item in observations for q in item.quotes],
                                     limit=200, calendar=days)
         now = datetime.now(UTC).isoformat()
-        result = {"demo": True, "bookable": False, "source": "fixture", "retrieved_at": now,
+        source_names = sorted({item.source for item in observations})
+        result = {"demo": app.state.demo, "bookable": False, "source": ", ".join(source_names), "retrieved_at": now,
                   "cache_ttl_seconds": app.state.cache.ttl, "total_matches": count,
                   "truncated": count > len(trips), "trips": [t.model_dump(mode="json") for t in trips],
                   "calendar": [{"date": day.isoformat(), **data} for day, data in days.items()],
                   "provider_status": [{"source": item.source, "fetched_at": item.fetched_at,
-                                       "expires_at": item.expires_at} for item in observations],
+                                       "expires_at": item.expires_at, "complete": item.complete} for item in observations],
                   "unavailable_sources": unavailable,
-                  "notice": "DEMO — synthetic examples, not live or bookable fares. Unknown fees are not zero."}
+                  "notice": ("DEMO — synthetic examples, not live or bookable fares. Unknown fees are not zero."
+                             if app.state.demo else
+                             "Unofficial Frontier SDK observations. Search coverage may be partial; prices and GoWild eligibility can change. Recheck directly with Frontier. Not a booking.")}
         if not unavailable:
             app.state.cache.put(key, result)
         app.state.metrics["last_success"] = now
@@ -254,6 +258,40 @@ def create_app(database_url=None):
         wishes = db.scalars(select(Wish).where(Wish.user_id == session.user_id).order_by(Wish.created_at)).all()
         return {"wishes": [{"id": w.id, **w.payload, "created_at": w.created_at} for w in wishes], "mode": "demo"}
 
+    @app.post("/api/account/fare-observations", status_code=201)
+    def import_fare_observation(payload: FareModelInput, session=Depends(current_user), db=Depends(db_session)):
+        normalized = normalize_fare_model(payload)
+        digest = import_hash(normalized)
+        existing = db.scalar(select(UserFareImport).where(
+            UserFareImport.user_id == session.user_id, UserFareImport.payload_hash == digest))
+        if existing:
+            return {"id": existing.id, **existing.payload, "duplicate": True}
+        if db.scalar(select(func.count(UserFareImport.id)).where(
+                UserFareImport.user_id == session.user_id)) >= 500:
+            raise HTTPException(409, "Maximum 500 imported fare observations per account")
+        row = UserFareImport(id=uuid4().hex, user_id=session.user_id,
+                             trip_identity=normalized["trip_identity"], payload_hash=digest,
+                             payload=normalized, imported_at=datetime.now(UTC).isoformat())
+        db.add(row)
+        db.commit()
+        return {"id": row.id, **row.payload, "duplicate": False}
+
+    @app.get("/api/account/fare-observations")
+    def list_fare_observations(session=Depends(current_user), db=Depends(db_session)):
+        rows = db.scalars(select(UserFareImport).where(UserFareImport.user_id == session.user_id)
+                          .order_by(UserFareImport.imported_at.desc()).limit(100)).all()
+        return {"source": "user_submitted", "provider_verified": False,
+                "observations": [{"id": row.id, **row.payload, "imported_at": row.imported_at}
+                                 for row in rows]}
+
+    @app.delete("/api/account/fare-observations/{observation_id}", status_code=204)
+    def delete_fare_observation(observation_id: str, session=Depends(current_user), db=Depends(db_session)):
+        row = db.get(UserFareImport, observation_id)
+        if not row or row.user_id != session.user_id:
+            raise HTTPException(404, "Fare observation not found")
+        db.delete(row)
+        db.commit()
+
     @app.post("/api/wishes", status_code=201)
     def save_wish(payload: WishInput, session=Depends(current_user), db=Depends(db_session)):
         if db.scalar(select(func.count(Wish.id)).where(Wish.user_id == session.user_id)) >= 30:
@@ -293,8 +331,10 @@ def create_app(database_url=None):
     def alert_preview(wish_id: str, session=Depends(current_user), db=Depends(db_session)):
         wish = owned(wish_id, session, db)
         query = WishInput.model_validate(wish.payload).search
-        trips, _ = ranked_trips(query, app.state.provider.search(query), limit=3)
-        return {"demo": True, "delivery": "disabled", "alerts": [preview(t) for t in trips[:3]]}
+        observations, unavailable = app.state.providers.observe(query, demo=app.state.demo)
+        trips, _ = ranked_trips(query, [q for item in observations for q in item.quotes], limit=3)
+        return {"demo": app.state.demo, "delivery": "disabled", "unavailable_sources": unavailable,
+                "alerts": [preview(t) for t in trips[:3]]}
 
     @app.get("/api/wishes/{wish_id}/history")
     def fare_history(wish_id: str, session=Depends(current_user), db=Depends(db_session)):
@@ -481,6 +521,7 @@ def create_app(database_url=None):
         db.execute(delete(DeliveryJob).where(DeliveryJob.user_id == session.user_id))
         db.execute(delete(PushSubscription).where(PushSubscription.user_id == session.user_id))
         db.execute(delete(NotificationPreference).where(NotificationPreference.user_id == session.user_id))
+        db.execute(delete(UserFareImport).where(UserFareImport.user_id == session.user_id))
         db.execute(delete(User).where(User.id == session.user_id))
         db.commit()
         response.delete_cookie("fw_session", path="/api")
@@ -490,16 +531,16 @@ def create_app(database_url=None):
         return {"provider": app.state.provider.health(), "providers": app.state.providers.health(), "metrics": app.state.metrics,
                 "cache": {"backend": app.state.cache.mode, "hits": app.state.cache.hits, "ttl_seconds": app.state.cache.ttl},
                 "database": "connected" if db.scalar(text("SELECT 1")) else "unavailable",
-                "scanning": {"live_enabled": False, "interval_seconds": 1800, "max_wishes_per_run": 30,
+                "scanning": {"automated_source_enabled": not app.state.demo, "interval_seconds": 43200, "max_wishes_per_run": 30,
                              "delivery": "discord_opt_in" if cipher() else "demo_outbox_only", "outbox_events": db.scalar(select(func.count(AlertEvent.id)))},
                 "retention": {"sessions_days": 7, "outbox_days": 30},
-                "limitations": ["No live provider", "Single-worker API rate limits"]}
+                "limitations": ([] if not app.state.demo else ["No live provider"]) + ["Searches are never reservations"]}
 
     @app.get("/api/admin/dashboard", dependencies=[Depends(admin)])
     def admin_dashboard(db=Depends(db_session)):
         schedule_row = db.get(RuntimeSetting, "schedule")
         schedule_data = schedule_row.value if schedule_row else {
-            "interval_seconds": 1800, "max_wishes_per_run": 30, "history_days": 30, "audit_days": 90}
+            "interval_seconds": 43200, "max_wishes_per_run": 30, "history_days": 30, "audit_days": 90}
         flag_row = db.get(RuntimeSetting, "flags")
         flags = flag_row.value if flag_row else {"maintenance": False, "calendar_enabled": True}
         channels_row = db.get(RuntimeSetting, "notification_channels")
@@ -584,7 +625,8 @@ def create_app(database_url=None):
             "audit": [{"id": item.id, "actor": item.actor, "action": item.action,
                        "target": item.target, "detail": item.detail, "created_at": item.created_at}
                       for item in audit_rows],
-            "live_provider_enabled": False,
+                "automated_source_enabled": not app.state.demo,
+                "live_provider_enabled": False,
         }
 
     @app.patch("/api/admin/users/{user_id}", dependencies=[Depends(admin)])

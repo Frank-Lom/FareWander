@@ -10,10 +10,9 @@ from .delivery import drain_deliveries, queue_for_wish
 from .discord import cipher, drain, schedule, trip_message
 from .history import record_observation, scope_key, trim_history
 from .matching import ranked_trips
-from .provider_pool import Capabilities, ProviderPool, Source
 from .models import WishInput
 from .notifications import enqueue, preview
-from .providers import FixtureProvider
+from .runtime_provider import make_provider_pool
 from .storage import (AdminAudit, AlertEvent, DiscordChannel, RuntimeSetting, ScanRun, Session,
                       Wish, WorkerState, make_database)
 
@@ -45,27 +44,26 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
         db.execute(delete(AdminAudit).where(
             AdminAudit.created_at < (now - timedelta(days=audit_days)).isoformat()))
         db.commit()
-        # Stable rotation avoids starving wishes beyond the per-run budget.
-        count = db.scalar(select(func.count(Wish.id)))
-        start = (int(now.timestamp()) // 1800 * max_wishes) % count if count else 0
-        wishes = list(db.scalars(select(Wish).order_by(Wish.id).offset(start).limit(max_wishes)))
+        # Only opted-in wishes are eligible for scheduled scans. Rotation among
+        # this bounded set avoids spending provider budget on dormant saves.
+        active = Wish.payload["alerts"]["enabled"].as_boolean().is_(True)
+        count = db.scalar(select(func.count(Wish.id)).where(active))
+        interval = min(86400, max(300, int(schedule_config.get("interval_seconds", 43200))))
+        start = (int(now.timestamp()) // interval * max_wishes) % count if count else 0
+        wishes = list(db.scalars(select(Wish).where(active).order_by(Wish.id).offset(start).limit(max_wishes)))
         if count > max_wishes and len(wishes) < max_wishes:
-            wishes += list(db.scalars(select(Wish).order_by(Wish.id).limit(max_wishes - len(wishes))))
+            wishes += list(db.scalars(select(Wish).where(active).order_by(Wish.id).limit(max_wishes - len(wishes))))
         matches = {}
         recorded = set()
         if pool is None:
-            pool = ProviderPool(SearchCache(os.getenv("REDIS_URL")), [
-                Source(FixtureProvider(), Capabilities(frozenset({"pass", "paid"}), True, 0, 120, True))
-            ])
+            pool, _, _ = make_provider_pool(SearchCache(os.getenv("REDIS_URL")))
         for wish in wishes:
             parsed = WishInput.model_validate(wish.payload)
-            if not parsed.alerts.enabled:
-                continue
             scanned += 1
             query = parsed.search
             key = query.model_dump_json()
             if key not in matches:
-                observations, _ = pool.observe(query, demo=True)
+                observations, _ = pool.observe(query, demo=pool.demo)
                 for observation in observations:
                     snapshot = (scope_key(query), observation.source)
                     if snapshot not in recorded:
@@ -94,7 +92,8 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
         worker.heartbeat_at, worker.last_success_at, worker.status = finished, finished, "healthy"
         db.execute(delete(ScanRun).where(ScanRun.requested_at < (now - timedelta(days=30)).isoformat()))
         db.commit()
-    return {"event": "fixture_scan", "demo": True, "scanned": scanned, "queued": queued, "sent": sent}
+    return {"event": "scheduled_scan", "demo": pool.demo if pool else True,
+            "scanned": scanned, "queued": queued, "sent": sent}
 
 
 def main():
@@ -103,9 +102,7 @@ def main():
     args = parser.parse_args()
     _, sessions = make_database()
     cache = SearchCache(os.getenv("REDIS_URL"))
-    pool = ProviderPool(cache, [
-        Source(FixtureProvider(), Capabilities(frozenset({"pass", "paid"}), True, 0, 120, True))
-    ])
+    pool, _, _ = make_provider_pool(cache)
     failures = 0
     next_scan = time.monotonic()
     while True:
@@ -147,7 +144,7 @@ def main():
             failures = 0
             with sessions() as db:
                 settings = db.get(RuntimeSetting, "schedule")
-                interval = int((settings.value if settings else {}).get("interval_seconds", 1800))
+                interval = int((settings.value if settings else {}).get("interval_seconds", 43200))
             next_scan = time.monotonic() + min(86400, max(300, interval))
         except Exception:
             if requested_id:
@@ -162,7 +159,7 @@ def main():
                         db.commit()
                 except Exception:
                     pass
-            print(json.dumps({"event": "fixture_scan_failed", "sent": 0}), flush=True)
+            print(json.dumps({"event": "scheduled_scan_failed", "sent": 0}), flush=True)
             failures += 1
             if args.once:
                 raise SystemExit(1) from None

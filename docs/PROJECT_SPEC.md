@@ -20,7 +20,7 @@ Generate practical round trips with adjustable minimum destination stay and a ma
 Multiple departure airports with favorites; favorites destinations; reusable wishlists with destination sets, preferred dates or flexible windows, duration and budget. Users can set several dream trips independently and receive alerts with links to official booking pages.
 
 ### Scanning
-Default scheduling concept around every 30 minutes, configurable and constrained by provider permissions/rate limits. Bias scans toward active wishlists and appropriate booking-window openings. Cache identical requests across users. Maintain observations of published availability and price, not fabricated odds.
+Default scheduled scans once every 12 hours (up to 24 hours is acceptable), configurable and constrained by provider permissions/rate limits. Prioritize opted-in dream trips and user-selected routes; never crawl the airline network. Cache identical requests across users. Maintain observations of published availability and price, not fabricated odds.
 
 ### Notifications
 Start with Discord webhooks (user-provided secrets stored encrypted or otherwise secured), then email and web push. Opt-in only, with quiet hours, minimum change threshold and per-trip deduplication. Alerts must include origin/destination, travel dates, passenger count, outbound and return status, indicative total, fees known/unknown, observation time and source.

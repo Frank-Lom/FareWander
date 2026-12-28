@@ -109,7 +109,8 @@ covered by integration tests. No airline endpoint is called by any test.
 
 Opt a dream trip into demo scanning and run the worker once to populate
 first seen, last seen and changes. The worker shares identical quote scopes
-through Redis and processes at most 30 wishes per run. At most 20,000
+through Redis and processes at most 30 opted-in wishes per run. The default
+scheduled interval is 12 hours (maximum 24 hours). At most 20,000
 observation states and 40,000 changes are retained. Set `FARE_HISTORY_DAYS`
 to 1–90 days (default 30) in the worker environment. A failed or partial
 provider result never marks a missing fare as unavailable. History is

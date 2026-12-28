@@ -30,9 +30,12 @@ class Leg:
 
 
 def usable(query, quote):
-    if quote.capacity < query.party or len(quote.segments) - 1 > query.max_stops:
+    stops = quote.stops if quote.stops is not None else len(quote.segments) - 1
+    if quote.capacity < query.party or stops > query.max_stops:
         return False
-    if query.fare_mode != "mixed" and quote.fare_mode != query.fare_mode:
+    if (query.fare_mode == "mixed" and quote.fare_mode == "award") or (
+        query.fare_mode != "mixed" and quote.fare_mode != query.fare_mode
+    ):
         return False
     for first, second in zip(quote.segments, quote.segments[1:]):
         minutes = (second.departure - first.arrival).total_seconds() / 60
@@ -135,6 +138,11 @@ def ranked_trips(query: Search, quotes: list[Quote], *, limit=None, known_price_
                             current = day["prices"].get(mode)
                             if current is None or total < current:
                                 day["prices"][mode] = total
+                        if mode == "award" and not alternate:
+                            award_miles = (out.quote.miles or 0) + ((back.quote.miles or 0) if back else 0)
+                            current_miles = day.setdefault("award_miles", {}).get("award")
+                            if current_miles is None or award_miles * query.party < current_miles:
+                                day["award_miles"]["award"] = award_miles * query.party
                 yield key, out, back, stay, cost, total
 
     if limit is not None:
@@ -150,11 +158,21 @@ def ranked_trips(query: Search, quotes: list[Quote], *, limit=None, known_price_
         status = ReturnStatus.UNKNOWN if query.trip_type == "one_way" else ReturnStatus.MISSING
         if back:
             status = back.quote.return_status
+        award = out.quote.fare_mode == "award" and (back is None or back.quote.fare_mode == "award")
+        miles_person = (out.quote.miles or 0) + ((back.quote.miles or 0) if back else 0) if award else None
+        source = out.quote.source if not back or out.quote.source == back.quote.source else (
+            f"{out.quote.source} + {back.quote.source}"
+        )
+        confidence = out.quote.confidence if not back or out.quote.confidence == back.quote.confidence else "unverified"
         trips.append(Trip(id=key[-1], outbound=out.quote, inbound=back.quote if back else None,
                           party=query.party, fare_mode=mode, return_status=status, stay_hours=stay,
                           alternate_return=bool(back and back.origin != out.destination),
                           per_person_cents=cost, total_cents=total,
-                          outbound_party_cents=out.total * query.party if out.total is not None else None))
+                          outbound_party_cents=out.total * query.party if out.total is not None else None,
+                          award_miles_per_person=miles_person,
+                          award_miles_party=miles_person * query.party if miles_person is not None else None,
+                          source=source, confidence=confidence,
+                          demo=out.quote.confidence == "demo" and (not back or back.quote.confidence == "demo")))
     return trips, count
 
 

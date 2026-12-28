@@ -15,7 +15,7 @@ Before implementing the next scanning round, maintain a concise comparison table
 
 ## Original FareWander scope from planning conversation
 The user purchased GoWild passes for two people and wants to find actual *usable trips* from DFW and optionally other nearby/alternate airports. LAS, DTW, SRQ/TPA and NYC are priority wishlist examples; user choices are not limited to those. Desired features include:
-- Configurable approximately 30-minute eligible scans (only if provider permits); departures and returns cross-matched, including paid return fallback, mixed pricing, one-way and same-day adventures, open-ended stays and an unlimited maximum duration option.
+- Configurable eligible scans (default 12 hours, at most daily unless the owner changes it and provider terms allow); prioritize active dreams and user-selected routes. Departures and returns are cross-matched, including paid return fallback, mixed pricing, one-way and same-day adventures, open-ended stays and an unlimited maximum duration option.
 - Multiple departure/arrival airports, favorites, dream trips/wishlists with stay durations/budgets and proactive deduplicated Discord/email/web alerts.
 - Support two-passenger availability with separate entitlement and whole-party charges. Return options are important: a cheap outbound ticket alone isn't a viable trip.
 - Useful practical filters: departures/arrivals, connections, trip duration, budget, pass vs paid vs award fares, blackout/peak days, early fees and baggage assumptions.

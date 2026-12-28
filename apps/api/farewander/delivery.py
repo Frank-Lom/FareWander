@@ -66,7 +66,7 @@ def send_push(ciphertext, content):
             return False, "push_endpoint_rejected", True
         from pywebpush import webpush
         private_key = Path(os.environ["WEBPUSH_PRIVATE_KEY_FILE"]).read_text().strip()
-        webpush(subscription_info=info, data=json.dumps({"title": "FareWander demo match", "body": content}),
+        webpush(subscription_info=info, data=json.dumps({"title": "FareWander fare observation", "body": content}),
                 vapid_private_key=private_key,
                 vapid_claims={"sub": os.getenv("WEBPUSH_SUBJECT", "mailto:admin@farewander.net")},
                 ttl=60, requests_kwargs={"timeout": 5})
@@ -87,9 +87,12 @@ def queue_for_wish(db, wish, trip, now, channels):
     city = f"{details['origin']} → {details['destination']}"
     cents = details["indicative_total_cents"]
     price = "unknown total" if cents is None else f"${cents // 100}.{cents % 100:02d} total"
-    body = (f"FareWander DEMO match: {city}; depart {details['outbound_at']}; "
+    label = "FareWander DEMO match" if details.get("demo", True) else "FareWander unverified provider observation"
+    award = (f"; {details['award_miles_party']} miles for party"
+             if details.get("award_miles_party") else "")
+    body = (f"{label}: {city}; depart {details['outbound_at']}; "
             f"return {details['return_at'] or 'not included'}; {details['party']} travelers; {price}. "
-            "Synthetic example, not verified availability or a reservation.")
+            f"Source {details.get('source', 'fixture')}{award}. not verified or bookable; confirm directly with the supplier.")
     stamp, queued = int(now.timestamp()), 0
     push_exists = db.scalar(select(PushSubscription.id).where(
         PushSubscription.user_id == wish.user_id).limit(1))
@@ -115,7 +118,7 @@ def queue_for_wish(db, wish, trip, now, channels):
         if db.get(DeliveryJob, ident):
             continue
         db.add(DeliveryJob(id=ident, user_id=wish.user_id, wish_id=wish.id, channel=channel,
-                           event_key=event_key, subject=f"FareWander demo match: {city}", content=body,
+                           event_key=event_key, subject=f"{label}: {city}", content=body,
                            created_at=now.astimezone(UTC).isoformat(), status="pending"))
         queued += 1
     if queued:

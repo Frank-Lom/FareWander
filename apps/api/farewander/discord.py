@@ -86,13 +86,16 @@ def schedule(db, channel, now, content, *, wish_id=None, ident=None):
 def trip_message(payload):
     cents = payload["indicative_total_cents"]
     price = "unknown" if cents is None else f"${cents // 100}.{cents % 100:02d} USD"
+    label = "FareWander DEMO" if payload.get("demo", True) else "FareWander unverified observation"
+    award = (f" · {payload['award_miles_party']} miles for party" if payload.get("award_miles_party") else "")
     return (
-        f"FareWander DEMO · {payload['origin']} → {payload['destination']} · {payload['party']} travelers\n"
+        f"{label} · {payload['origin']} → {payload['destination']} · {payload['party']} travelers{award}\n"
         f"Depart: {payload['outbound_at']} · Return: {payload['return_at'] or 'none'}\n"
         f"Return status: {payload['return_status'].replace('_', ' ')}\n"
         f"Party flight subtotal: {price}. {payload['fees']}.\n"
         f"Source: {payload['source']} · Observed: {payload['observed_at']}\n"
-        "Synthetic data. No booking or reservation. https://www.flyfrontier.com/deals/gowild-pass/"
+        f"Source: {payload.get('source', 'fixture')}. Not a reservation. Recheck with the supplier. "
+        "https://www.flyfrontier.com/deals/gowild-pass/"
     )
 
 

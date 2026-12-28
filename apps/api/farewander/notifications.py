@@ -14,16 +14,20 @@ def is_quiet(rule: AlertRule, now: datetime):
 
 
 def preview(trip: Trip):
-    return {"demo": True, "delivery": "preview_only", "source": "fixture", "party": trip.party,
+    message = ("DEMO — synthetic example, not a live fare or reservation. Nothing has been sent."
+               if trip.demo else
+               "Unofficial provider observation, not a reservation. Recheck the supplier before travel.")
+    return {"demo": trip.demo, "delivery": "preview_only", "source": trip.source, "party": trip.party,
             "origin": trip.outbound.segments[0].origin,
             "destination": trip.outbound.segments[-1].destination,
             "outbound_at": trip.outbound.segments[0].departure.isoformat(),
             "return_at": trip.inbound.segments[0].departure.isoformat() if trip.inbound else None,
             "return_status": trip.return_status, "indicative_total_cents": trip.total_cents,
-            "fees": "Synthetic mandatory fees; optional baggage/seat fees unknown",
+            "award_miles_party": trip.award_miles_party,
+            "fees": "Synthetic fees" if trip.demo else "Reported cash fare/fees; optional baggage and final checkout price may differ",
             "observed_at": trip.outbound.observed_at.isoformat(), "bookable": False,
             "official_information_url": "https://www.flyfrontier.com/deals/gowild-pass/",
-            "message": "DEMO — not a live fare or reservation. Nothing has been sent."}
+            "message": message}
 
 
 def enqueue(db, wish: Wish, trip: Trip, now: datetime):

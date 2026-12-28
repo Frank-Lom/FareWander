@@ -83,11 +83,17 @@ class Segment(Model):
 class Quote(Model):
     id: str
     segments: list[Segment] = Field(min_length=1, max_length=4)
-    fare_mode: Literal["pass", "paid"]
+    fare_mode: Literal["pass", "paid", "award"]
+    fare_tier: Literal["go_wild", "standard", "discounted", "saver", "award"] | None = None
+    reported_total_cents: int | None = Field(default=None, ge=0)
+    miles: int | None = Field(default=None, ge=0)
+    miles_fees_cents: int | None = Field(default=None, ge=0)
+    stops: int | None = Field(default=None, ge=0, le=3)
+    price_basis: Literal["per_person"] = "per_person"
     capacity: int = Field(ge=0)
     return_status: ReturnStatus = ReturnStatus.ELIGIBLE
     source: str = "fixture"
-    confidence: Literal["demo", "verified"] = "demo"
+    confidence: Literal["demo", "provider_observed", "user_submitted", "verified", "unverified"] = "demo"
     observed_at: datetime
     currency: Literal["USD"] = "USD"
     conditions: str = "Synthetic example. Not bookable. Bags and seats unknown. Each pass traveler needs a pass."
@@ -101,6 +107,8 @@ class Quote(Model):
 
     @property
     def total(self):
+        if self.reported_total_cents is not None:
+            return self.reported_total_cents
         totals = [s.total for s in self.segments]
         return None if None in totals else sum(totals)
 
@@ -112,10 +120,10 @@ class Search(Model):
     end_date: date = date(2027, 1, 18)
     return_end_date: date | None = None
     alternate_returns: bool = False
-    return_fare: Literal["any", "pass", "paid"] = "any"
+    return_fare: Literal["any", "pass", "paid", "award"] = "any"
     party: int = Field(default=2, ge=1, le=9)
     trip_type: Literal["round_trip", "one_way", "same_day"] = "round_trip"
-    fare_mode: Literal["pass", "paid", "mixed"] = "mixed"
+    fare_mode: Literal["pass", "paid", "award", "mixed"] = "mixed"
     min_stay_hours: float = Field(default=3, ge=0, le=2160)
     max_stay_hours: float | None = Field(default=None, ge=0, le=2160)
     max_stops: int = Field(default=1, ge=0, le=3)
@@ -161,14 +169,18 @@ class Trip(Model):
     outbound: Quote
     inbound: Quote | None
     party: int
-    fare_mode: Literal["pass", "paid", "mixed"]
+    fare_mode: Literal["pass", "paid", "award", "mixed"]
     return_status: ReturnStatus
     stay_hours: float | None
     per_person_cents: int | None
     total_cents: int | None
     outbound_party_cents: int | None
+    award_miles_per_person: int | None = None
+    award_miles_party: int | None = None
+    source: str = "fixture"
+    confidence: Literal["demo", "provider_observed", "user_submitted", "verified", "unverified"] = "demo"
     currency: Literal["USD"] = "USD"
-    demo: Literal[True] = True
+    demo: bool = True
     bookable: Literal[False] = False
     booking_url: None = None
     alternate_return: bool = False
@@ -202,9 +214,9 @@ class WishInput(Model):
 
 
 class SearchResponse(Model):
-    demo: Literal[True] = True
+    demo: bool = True
     bookable: Literal[False] = False
-    source: Literal["fixture"] = "fixture"
+    source: str = "fixture"
     retrieved_at: datetime
     cache_ttl_seconds: int
     total_matches: int

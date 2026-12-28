@@ -55,6 +55,7 @@ class ProviderPool:
             raise ValueError("Provider names must be unique")
         self.cache = cache
         self.sources = sources
+        self.demo = all(source.capabilities.demo for source in sources)
         self.locks = [Lock() for _ in range(8)]
 
     @staticmethod
@@ -71,6 +72,11 @@ class ProviderPool:
         return "farewander:result:v3:" + sha256((names + query.model_dump_json()).encode()).hexdigest()
 
     def permitted(self, source):
+        return self.permitted_cost(source, 1)
+
+    def permitted_cost(self, source, cost):
+        if cost <= 0:
+            return False
         window = int(datetime.now(UTC).timestamp()) // 60
         if source.capabilities.demo:
             return True  # Deterministic local work, no supplier budget.
@@ -80,7 +86,7 @@ class ProviderPool:
         key = f"farewander:budget:{source.adapter.name}:{window}"
         try:
             with self.cache.redis.pipeline() as pipe:
-                count, _ = pipe.incr(key).expire(key, 120).execute()
+                count, _ = pipe.incrby(key, cost).expire(key, 120).execute()
             return count <= source.capabilities.requests_per_minute
         except RedisError:
             return False
@@ -102,9 +108,12 @@ class ProviderPool:
                     source.cache_hits += 1
                     observations.append(Observation(source.adapter.name, cached["fetched_at"],
                                                     cached["expires_at"], QUOTES.validate_python(cached["quotes"]),
-                                                    True, caps.complete_snapshots))
+                                                    True, cached.get("complete", caps.complete_snapshots)))
                     continue
-                if monotonic() < source.retry_at or not self.permitted(source):
+                request_cost = source.adapter.request_budget(query) if hasattr(source.adapter, "request_budget") else 1
+                if monotonic() < source.retry_at or not self.permitted_cost(source, request_cost):
+                    if not caps.demo:
+                        source.last_failure_code = "rate_limited"
                     unavailable.append(source.adapter.name)
                     continue
                 try:
@@ -140,14 +149,15 @@ class ProviderPool:
                     continue
                 fetched = now.isoformat()
                 expires = (now + timedelta(seconds=caps.ttl_seconds)).isoformat()
+                complete = caps.complete_snapshots and not getattr(source.adapter, "last_partial", False)
                 source.last_success = fetched
                 source.last_failure_code = None
                 source.failures = 0
                 source.retry_at = 0
-                self.cache.put(key, {"fetched_at": fetched, "expires_at": expires,
+                self.cache.put(key, {"fetched_at": fetched, "expires_at": expires, "complete": complete,
                                      "quotes": QUOTES.dump_python(quotes, mode="json")})
                 observations.append(Observation(source.adapter.name, fetched, expires, quotes,
-                                                False, caps.complete_snapshots))
+                                                False, complete))
         return observations, unavailable
 
     def health(self):
