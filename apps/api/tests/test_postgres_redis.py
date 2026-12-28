@@ -33,4 +33,3 @@ def test_postgres_migration_persistence_and_redis(monkeypatch):
     cache.put(key, {"demo": True})
     assert SearchCache(os.environ["TEST_REDIS_URL"]).get(key) == {"demo": True}
     cache.redis.delete(key)
-79b25376962be25c1ce44de5dbe94f557b1f5e14
