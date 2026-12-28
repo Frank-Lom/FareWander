@@ -107,6 +107,7 @@ def main():
     next_scan = time.monotonic()
     while True:
         requested_id = None
+        stage = "queue_check"
         try:
             with sessions() as db:
                 requested = db.scalar(select(ScanRun).where(ScanRun.status == "queued")
@@ -115,6 +116,7 @@ def main():
                     requested_id = requested.id
             now_mono = time.monotonic()
             if requested_id is None and now_mono < next_scan:
+                stage = "wait_for_request"
                 remaining = max(1, int(next_scan - now_mono))
                 if cache.redis:
                     cache.redis.blpop("farewander:scan:requests", timeout=min(30, remaining))
@@ -132,6 +134,7 @@ def main():
                 if requested_id is None and time.monotonic() < next_scan:
                     continue
             if requested_id is None:
+                stage = "create_scan"
                 timestamp = datetime.now(UTC).isoformat()
                 ident = os.urandom(16).hex()
                 with sessions() as db:
@@ -139,14 +142,16 @@ def main():
                                    scanned=0, queued=0, sent=0))
                     db.commit()
                 requested_id = ident
+            stage = "run_scan"
             result = run_once(sessions, pool=pool, scan_id=requested_id)
             print(json.dumps(result), flush=True)
             failures = 0
+            stage = "read_schedule"
             with sessions() as db:
                 settings = db.get(RuntimeSetting, "schedule")
                 interval = int((settings.value if settings else {}).get("interval_seconds", 43200))
             next_scan = time.monotonic() + min(86400, max(300, interval))
-        except Exception:
+        except Exception as exc:
             if requested_id:
                 try:
                     with sessions() as db:
@@ -159,10 +164,12 @@ def main():
                         db.commit()
                 except Exception:
                     pass
-            print(json.dumps({"event": "scheduled_scan_failed", "sent": 0}), flush=True)
+            print(json.dumps({"event": "scheduled_scan_failed", "stage": stage,
+                              "error_type": type(exc).__name__, "sent": 0}), flush=True)
             failures += 1
             if args.once:
                 raise SystemExit(1) from None
+            time.sleep(min(60, 2 ** min(failures, 6)))
         if args.once:
             break
 
