@@ -16,7 +16,7 @@ cryptography==51.0.1
 cyclonedx-python-lib==11.14.0
 defusedxml==0.7.1
 fastapi==0.168.5
-flights @ git+https://github.com/ericchansen/flights.git@090f4247dc334aa8a6fc240fc0b7633fe4f962d8
+flights @ https://github.com/ericchansen/flights/archive/090f4247dc334aa8a6fc240fc0b7633fe4f962d8.zip
 filelock==4.7.0
 frozenlist==1.8.0
 h11==0.16.0

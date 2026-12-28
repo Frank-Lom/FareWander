@@ -12,7 +12,7 @@ charset-normalizer==3.5.3
 click==8.5.1
 cryptography==51.0.1
 fastapi==0.168.5
-flights @ git+https://github.com/ericchansen/flights.git@090f4247dc334aa8a6fc240fc0b7633fe4f962d8
+flights @ https://github.com/ericchansen/flights/archive/090f4247dc334aa8a6fc240fc0b7633fe4f962d8.zip
 frozenlist==1.8.0
 h11==0.16.0
 http-ece==1.2.3
