@@ -1,0 +1,37 @@
+{
+  "sample_kind": "sanitized_live_matching_itinerary_pair",
+  "source": "Frontier public booking page via ordinary read-only HTTP GETs; unofficial and not endorsed",
+  "route": "DEN-LAS",
+  "travel_date": "2026-12-28",
+  "retrieved_at_utc_date": "2026-12-28",
+  "party_1": {
+    "adults": 1,
+    "flightNumber": 1765,
+    "carrierCode": "F9",
+    "departureStation": "DEN",
+    "arrivalStation": "LAS",
+    "departureDate": "2026-12-28T19:08:00",
+    "arrivalDate": "2026-12-28T20:08:00",
+    "standardFare": 260.98,
+    "discountDenFare": 259.98,
+    "isGoWildFareEnabled": true,
+    "goWildFare": 178.99,
+    "goWildFareSeatsRemaining": null,
+    "milesFare": 0.0
+  },
+  "party_2": {
+    "adults": 2,
+    "flightNumber": 1765,
+    "carrierCode": "F9",
+    "departureStation": "DEN",
+    "arrivalStation": "LAS",
+    "departureDate": "2026-12-28T19:08:00",
+    "arrivalDate": "2026-12-28T20:08:00",
+    "standardFare": 260.98,
+    "discountDenFare": 259.98,
+    "isGoWildFareEnabled": true,
+    "goWildFare": 178.99,
+    "goWildFareSeatsRemaining": null,
+    "milesFare": 0.0
+  }
+}

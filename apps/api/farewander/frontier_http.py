@@ -13,8 +13,8 @@ import time
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from urllib.error import HTTPError
-from urllib.parse import urlencode
-from urllib.request import HTTPCookieProcessor, Request, build_opener
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, Request, build_opener
 
 from .frontier_sdk import classify_failure
 from .models import Quote, ReturnStatus, Search, Segment, ZONES
@@ -30,6 +30,17 @@ CHALLENGE_MARKERS = (
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 HTTP_REQUESTS_PER_SEARCH = 2  # InternalSelect plus the booking site's normal redirect.
 MIN_OPERATION_GAP_SECONDS = 5
+ALLOWED_REDIRECT_HOST = "booking.flyfrontier.com"
+
+
+class FrontierRedirectHandler(HTTPRedirectHandler):
+    """Keep the small provider egress surface on Frontier's booking origin."""
+
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        target = urlsplit(newurl)
+        if target.scheme != "https" or target.hostname != ALLOWED_REDIRECT_HOST:
+            raise ProviderFailure("access_blocked", stage="redirect", status_code=code)
+        return super().redirect_request(request, fp, code, msg, headers, newurl)
 
 
 def money_cents(value):
@@ -273,8 +284,9 @@ def _normalize_flight(flight, origin, destination, party, observed_at, travel_da
         "source": "frontier_http_unofficial", "confidence": "provider_observed",
         "observed_at": observed_at, "currency": "USD",
         "conditions": "Unofficial Frontier website observation; not endorsed by Frontier. "
-                      "Requested party size was included. Taxes, fees and baggage may be incomplete; "
-                      "fare amount basis is unverified; recheck directly. Not a booking."
+                      "The provider returned fares for the requested party; exact remaining GoWild seats "
+                      "may be undisclosed. Taxes, surcharges and baggage may not be broken out; recheck "
+                      "the final amount directly. Not a booking."
                       + (" Arrival times were calculated from listed leg durations." if arrival_derived else ""),
     }
     quotes = []
@@ -289,17 +301,17 @@ def _normalize_flight(flight, origin, destination, party, observed_at, travel_da
             quotes.append(Quote(
                 id=f"{origin}-{destination}-{segments[0].departure.date()}-{flight_number}-{tier}",
                 fare_mode=mode, fare_tier=tier, reported_total_cents=amount,
-                price_basis="unknown", **common,
+                price_basis="per_person", **common,
             ))
     try:
         gowild = money_cents(flight.get("goWildFare")) if flight.get("isGoWildFareEnabled") else None
     except ProviderFailure:
         raise ProviderFailure("parse_error", stage="flight_search", missing_fields=["goWildFare"]) from None
-    if gowild is not None and seats is not None and seats >= party:
+    if gowild is not None and (seats is None or seats >= party):
         quotes.append(Quote(
             id=f"{origin}-{destination}-{segments[0].departure.date()}-{flight_number}-go_wild",
             fare_mode="pass", fare_tier="go_wild", reported_total_cents=gowild,
-            price_basis="unknown", capacity=seats,
+            price_basis="per_person", capacity=seats if seats is not None else party,
             **{key: value for key, value in common.items() if key != "capacity"},
         ))
     try:
@@ -315,7 +327,7 @@ def _normalize_flight(flight, origin, destination, party, observed_at, travel_da
         quotes.append(Quote(
             id=f"{origin}-{destination}-{segments[0].departure.date()}-{flight_number}-award",
             fare_mode="award", fare_tier="award", miles=miles, miles_fees_cents=fees,
-            reported_total_cents=fees, price_basis="unknown", **common,
+            reported_total_cents=fees, price_basis="per_person", **common,
         ))
     return quotes
 
@@ -326,9 +338,10 @@ class FrontierHTTPAdapter:
     name = "frontier_http_unofficial"
     confidence = "provider_observed"
 
-    def __init__(self, *, max_operations=6, opener_factory=None):
+    def __init__(self, *, max_operations=6, opener_factory=None, coordination_redis=None):
         self.max_operations = max(1, min(30, int(max_operations)))
         self._opener_factory = opener_factory or self._new_opener
+        self._coordination_redis = coordination_redis
         self._lock = threading.Lock()
         self._last_operation_at = 0.0
         self.last_operation_count = 0
@@ -337,7 +350,7 @@ class FrontierHTTPAdapter:
 
     @staticmethod
     def _new_opener():
-        return build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        return build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()), FrontierRedirectHandler())
 
     def health(self):
         return {"source": self.name, "mode": "unofficial_provider_observed", "verified": False,
@@ -407,6 +420,8 @@ class FrontierHTTPAdapter:
             status = int(exc.code)
             headers = exc.headers or {}
             body = b""
+        except ProviderFailure:
+            raise
         except Exception as exc:
             failure = classify_failure(exc)
             raise ProviderFailure(failure.code, stage=stage) from None
@@ -469,38 +484,57 @@ class FrontierHTTPAdapter:
         quotes = []
         # One in-flight Frontier request per adapter instance; no retry on any error.
         with self._lock:
-            for origin, destination, travel_date in selected:
-                if self._last_operation_at:
-                    remaining = MIN_OPERATION_GAP_SECONDS - (time.monotonic() - self._last_operation_at)
-                    if remaining > 0:
-                        time.sleep(remaining)
-                self._last_operation_at = time.monotonic()
-                self.last_operation_count += 1
-                flights = self._fetch(origin, destination, travel_date, query.party)
+            distributed_lock = None
+            if self._coordination_redis is not None:
                 try:
-                    partial_errors = []
-                    normalized = normalize_flights(
-                        flights, origin, destination, query.party, observed_at,
-                        travel_date=travel_date, partial_errors=partial_errors)
-                    if partial_errors:
-                        self.last_partial = True
-                        current = self.last_diagnostic or {}
-                        current["partial_coverage"] = True
-                        current["malformed_itineraries"] = len(partial_errors)
-                        current["partial_fields"] = sorted(set(partial_errors))[:16]
-                        self.last_diagnostic = current
-                    if flights and not normalized and partial_errors:
-                        raise ProviderFailure(
-                            "response_schema_failure", stage="flight_search",
-                            status_code=(self.last_diagnostic or {}).get("http_status"),
-                            missing_fields=sorted(set(partial_errors))[:16])
-                    quotes.extend(normalized)
-                except ProviderFailure as exc:
-                    diagnostic = self.last_diagnostic or {}
-                    if exc.diagnostic.get("http_status") is None:
-                        for key in ("http_status", "content_type", "response_bytes", "retry_after"):
-                            if diagnostic.get(key) is not None:
-                                exc.diagnostic[key] = diagnostic[key]
-                    self.last_diagnostic = exc.diagnostic
+                    distributed_lock = self._coordination_redis.lock(
+                        f"farewander:provider:request:{self.name}", timeout=360)
+                    if not distributed_lock.acquire(blocking=True, blocking_timeout=10):
+                        raise ProviderFailure("budget_exhausted", stage="provider_concurrency")
+                except ProviderFailure:
                     raise
+                except Exception:
+                    raise ProviderFailure("budget_exhausted", stage="provider_concurrency") from None
+            try:
+                for origin, destination, travel_date in selected:
+                    if self._last_operation_at:
+                        remaining = MIN_OPERATION_GAP_SECONDS - (time.monotonic() - self._last_operation_at)
+                        if remaining > 0:
+                            time.sleep(remaining)
+                    self._last_operation_at = time.monotonic()
+                    self.last_operation_count += 1
+                    flights = self._fetch(origin, destination, travel_date, query.party)
+                    try:
+                        partial_errors = []
+                        normalized = normalize_flights(
+                            flights, origin, destination, query.party, observed_at,
+                            travel_date=travel_date, partial_errors=partial_errors)
+                        if partial_errors:
+                            self.last_partial = True
+                            current = self.last_diagnostic or {}
+                            current["partial_coverage"] = True
+                            current["malformed_itineraries"] = len(partial_errors)
+                            current["partial_fields"] = sorted(set(partial_errors))[:16]
+                            self.last_diagnostic = current
+                        if flights and not normalized and partial_errors:
+                            raise ProviderFailure(
+                                "response_schema_failure", stage="flight_search",
+                                status_code=(self.last_diagnostic or {}).get("http_status"),
+                                missing_fields=sorted(set(partial_errors))[:16])
+                        quotes.extend(normalized)
+                    except ProviderFailure as exc:
+                        diagnostic = self.last_diagnostic or {}
+                        if exc.diagnostic.get("http_status") is None:
+                            for key in ("http_status", "content_type", "response_bytes", "retry_after"):
+                                if diagnostic.get(key) is not None:
+                                    exc.diagnostic[key] = diagnostic[key]
+                        self.last_diagnostic = exc.diagnostic
+                        raise
+            finally:
+                if distributed_lock is not None:
+                    try:
+                        distributed_lock.release()
+                    except Exception:
+                        # Request budget and individual upstream diagnostics remain authoritative.
+                        pass
         return quotes

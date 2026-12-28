@@ -1,6 +1,7 @@
 # Explicit operator opt-in for encrypted provider settings and outbound
 # notification delivery. The directory is mounted read-only to uid/gid 10001;
-# only the worker receives an external network. No ports are published.
+# API and worker provider egress remains available, with an additional worker
+# notification network. No ports are published.
 services:
   api:
     environment:

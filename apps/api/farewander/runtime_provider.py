@@ -24,7 +24,8 @@ def make_provider_pool(cache: SearchCache):
         )]), provider, True
     if mode == "frontier_http":
         provider = FrontierHTTPAdapter(max_operations=setting_int(
-            "FRONTIER_HTTP_MAX_OPERATIONS_PER_SEARCH", 6, 1, 30))
+            "FRONTIER_HTTP_MAX_OPERATIONS_PER_SEARCH", 6, 1, 30),
+            coordination_redis=cache.redis)
         caps = Capabilities(
             frozenset({"pass", "paid", "award"}), False,
             setting_int("FRONTIER_HTTP_REQUESTS_PER_MINUTE", 12, 1, 60),

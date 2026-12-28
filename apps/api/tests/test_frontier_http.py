@@ -4,10 +4,12 @@ import json
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import Request
 
 import pytest
 
-from farewander.frontier_http import FrontierHTTPAdapter, normalize_flights, parse_flightdata
+from farewander.frontier_http import (FrontierHTTPAdapter, FrontierRedirectHandler,
+                                      normalize_flights, parse_flightdata)
 from farewander.models import Search
 from farewander.providers import ProviderFailure
 from farewander.cache import SearchCache
@@ -77,6 +79,28 @@ class Opener:
         return self.response
 
 
+class DistributedLock:
+    def __init__(self, acquired=True):
+        self.acquired = acquired
+        self.released = False
+
+    def acquire(self, **_kwargs):
+        return self.acquired
+
+    def release(self):
+        self.released = True
+
+
+class LockRedis:
+    def __init__(self, lock):
+        self.lock_object = lock
+        self.requested = None
+
+    def lock(self, name, timeout):
+        self.requested = (name, timeout)
+        return self.lock_object
+
+
 class BudgetRedis:
     def __init__(self):
         self.values = {}
@@ -139,8 +163,8 @@ def test_frontier_http_preserves_fare_tiers_segments_party_and_provenance():
     assert request.get_header("User-agent").startswith("FareWander/")
     assert {quote.fare_tier for quote in quotes} == {"standard", "discounted", "go_wild", "award"}
     paid = next(quote for quote in quotes if quote.fare_tier == "standard")
-    assert paid.reported_total_cents == 12000 and paid.total is None
-    assert paid.price_basis == "unknown" and paid.capacity == 2
+    assert paid.reported_total_cents == paid.total == 12000
+    assert paid.price_basis == "per_person" and paid.capacity == 2
     assert paid.segments[0].flight_number == "F9 123"
     assert paid.segments[0].operating_carrier == "F9"
     assert len(paid.segments) == 2 and paid.stops == 1
@@ -148,7 +172,7 @@ def test_frontier_http_preserves_fare_tiers_segments_party_and_provenance():
     assert paid.segments[1].arrival == datetime(2026, 12, 29, 19, 45, tzinfo=UTC)
     assert paid.segments[0].taxes_cents is None and paid.segments[0].mandatory_fees_cents is None
     gowild = next(quote for quote in quotes if quote.fare_tier == "go_wild")
-    assert gowild.reported_total_cents == 1875 and gowild.total is None and gowild.capacity == 3
+    assert gowild.reported_total_cents == gowild.total == 1875 and gowild.capacity == 3
     award = next(quote for quote in quotes if quote.fare_mode == "award")
     assert award.miles == 15000 and award.miles_fees_cents == 560
     assert all(quote.source == adapter.name and quote.confidence == "provider_observed" for quote in quotes)
@@ -157,9 +181,9 @@ def test_frontier_http_preserves_fare_tiers_segments_party_and_provenance():
                                     "prices": {}, "award_miles": {}}}
     trips, count = ranked_trips(query, quotes, calendar=calendar)
     assert count == 3
-    assert any(trip.fare_mode == "pass" and trip.total_cents is None for trip in trips)
+    assert any(trip.fare_mode == "pass" and trip.total_cents == 3750 for trip in trips)
     assert calendar[date(2026, 12, 29)]["pass_matches"] == 1
-    assert calendar[date(2026, 12, 29)]["prices"] == {}
+    assert calendar[date(2026, 12, 29)]["prices"]["pass"] == 3750
 
 
 def test_http_adapter_does_not_claim_gowild_for_insufficient_seat_count():
@@ -168,9 +192,11 @@ def test_http_adapter_does_not_claim_gowild_for_insufficient_seat_count():
     assert "go_wild" not in {quote.fare_tier for quote in quotes}
 
 
-def test_http_adapter_does_not_claim_gowild_without_reported_remaining_seats():
+def test_http_adapter_preserves_party_specific_gowild_offer_with_unknown_remaining_seats():
     quotes = normalize_flights([flight(seats=None)], "DFW", "LAS", 2, datetime.now(UTC))
-    assert "go_wild" not in {quote.fare_tier for quote in quotes}
+    gowild = next(quote for quote in quotes if quote.fare_tier == "go_wild")
+    assert gowild.capacity == 2
+    assert "exact remaining GoWild seats may be undisclosed" in gowild.conditions
 
 
 def test_http_adapter_parses_frontier_formatted_local_times_when_iso_fields_are_absent():
@@ -204,8 +230,7 @@ def test_sanitized_live_response_normalizes_real_frontier_schema_into_search_cal
     assert quotes[0].segments[0].flight_number == "F9 1649"
     assert quotes[0].segments[0].operating_carrier == "F9"
     assert quotes[0].reported_total_cents == 18798
-    assert quotes[0].price_basis == "unknown"
-    assert "basis is unverified" in quotes[0].conditions
+    assert quotes[0].price_basis == "per_person"
     assert quotes[0].segments[0].taxes_cents is None
     assert quotes[0].segments[0].mandatory_fees_cents is None
     connection = next(quote for quote in quotes if quote.id.endswith("F9 3283+F9 1019-standard"))
@@ -222,8 +247,41 @@ def test_sanitized_live_response_normalizes_real_frontier_schema_into_search_cal
     trips, count = ranked_trips(query, quotes, calendar=calendar)
     assert count == 6 and trips
     assert calendar[date(2026, 12, 28)]["complete"] == 6
-    assert all(trip.total_cents is None for trip in trips)
-    assert calendar[date(2026, 12, 28)]["prices"] == {}
+    assert all(trip.total_cents is not None for trip in trips)
+    assert calendar[date(2026, 12, 28)]["prices"]["paid"] == min(
+        trip.total_cents for trip in trips if trip.total_cents is not None)
+
+
+def test_live_party_comparison_supports_per_person_pricing_and_undisclosed_gowild_seats():
+    path = Path(__file__).parent / "fixtures/frontier_live_den_las_party_compare_20261228.json"
+    pair = json.loads(path.read_text())
+    normalized = []
+    for party_name in ("party_1", "party_2"):
+        observed = pair[party_name]
+        row = {key: value for key, value in observed.items()
+               if key not in {"adults", "flightNumber", "carrierCode", "departureStation", "arrivalStation",
+                              "departureDate", "arrivalDate"}}
+        row["legs"] = [{"departureStation": observed["departureStation"],
+                        "arrivalStation": observed["arrivalStation"],
+                        "flightNumber": observed["flightNumber"],
+                        "carrierCode": observed["carrierCode"],
+                        "departureDate": observed["departureDate"],
+                        "arrivalDate": observed["arrivalDate"]}]
+        quotes = normalize_flights([row], "DEN", "LAS", observed["adults"],
+                                   datetime(2026, 12, 28, 5, 30, tzinfo=UTC),
+                                   travel_date=date(2026, 12, 28))
+        normalized.extend(quotes)
+
+    standard = [quote for quote in normalized if quote.fare_tier == "standard"]
+    discounted = [quote for quote in normalized if quote.fare_tier == "discounted"]
+    gowild = [quote for quote in normalized if quote.fare_tier == "go_wild"]
+    assert [quote.reported_total_cents for quote in standard] == [26098, 26098]
+    assert [quote.reported_total_cents for quote in discounted] == [25998, 25998]
+    assert [quote.reported_total_cents for quote in gowild] == [17899, 17899]
+    assert all(quote.price_basis == "per_person" for quote in normalized)
+    assert [quote.capacity for quote in gowild] == [1, 2]
+    assert all("exact remaining GoWild seats may be undisclosed" in quote.conditions for quote in gowild)
+    assert all(quote.miles is None for quote in normalized)
 
 
 def test_time_only_fields_support_overnights_connections_and_duration_fallback():
@@ -348,6 +406,49 @@ def test_http_adapter_has_bounded_rotating_scans_and_requires_selected_routes():
     with pytest.raises(ProviderFailure) as caught:
         adapter.search(query.model_copy(update={"destinations": []}))
     assert caught.value.code == "configuration_missing"
+
+
+def test_http_adapter_uses_shared_redis_lock_for_single_request_concurrency():
+    lock = DistributedLock()
+    redis = LockRedis(lock)
+    opener = Opener(Response(page([flight()])))
+    adapter = FrontierHTTPAdapter(max_operations=1, opener_factory=lambda: opener,
+                                  coordination_redis=redis)
+    query = Search(origins=["DFW"], destinations=["LAS"], start_date=date(2026, 12, 29),
+                   end_date=date(2026, 12, 29), trip_type="one_way")
+
+    adapter.search(query)
+
+    assert redis.requested == ("farewander:provider:request:frontier_http_unofficial", 360)
+    assert lock.released is True and len(opener.calls) == 1
+
+
+def test_http_adapter_does_not_query_if_shared_concurrency_lock_is_busy():
+    redis = LockRedis(DistributedLock(acquired=False))
+    opener = Opener(Response(page([flight()])))
+    adapter = FrontierHTTPAdapter(max_operations=1, opener_factory=lambda: opener,
+                                  coordination_redis=redis)
+    query = Search(origins=["DFW"], destinations=["LAS"], start_date=date(2026, 12, 29),
+                   end_date=date(2026, 12, 29), trip_type="one_way")
+
+    with pytest.raises(ProviderFailure) as caught:
+        adapter.search(query)
+
+    assert caught.value.code == "budget_exhausted"
+    assert caught.value.diagnostic["stage"] == "provider_concurrency"
+    assert opener.calls == []
+
+
+def test_http_provider_redirects_only_to_frontier_booking_host():
+    handler = FrontierRedirectHandler()
+    request = Request("https://booking.flyfrontier.com/Flight/InternalSelect")
+    redirected = handler.redirect_request(request, None, 302, "Found", {},
+                                          "https://booking.flyfrontier.com/Flight/Select")
+    assert redirected.full_url == "https://booking.flyfrontier.com/Flight/Select"
+    with pytest.raises(ProviderFailure) as caught:
+        handler.redirect_request(request, None, 302, "Found", {}, "https://outside.example/result")
+    assert caught.value.code == "access_blocked"
+    assert caught.value.diagnostic["stage"] == "redirect"
 
 
 def test_provider_pool_stops_after_denial_and_honors_retry_after():

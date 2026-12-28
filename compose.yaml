@@ -86,6 +86,7 @@ services:
     restart: 'no'
   api:
     <<: *api
+    networks: [private, provider_egress]
     depends_on:
       migrate: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
@@ -119,6 +120,7 @@ services:
     restart: unless-stopped
   worker:
     <<: *api
+    networks: [private, provider_egress]
     command: [python, -m, farewander.worker]
     environment:
       <<: *api-env
@@ -133,4 +135,6 @@ networks:
   private:
     internal: true
   edge:
+    driver: bridge
+  provider_egress:
     driver: bridge

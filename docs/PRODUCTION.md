@@ -20,7 +20,10 @@ Production uses project `farewander-production` and
 `compose.production.yaml` in addition to `compose.yaml`. All services have
 zero published Docker ports. Host Nginx connects to `172.30.247.2:3180` on
 `fw-prod-edge`. PostgreSQL, Redis, API, migration and worker use
-`fw-prod-private`. Check that `172.30.247.0/28` is free before deploying.
+`fw-prod-private`. The API and worker also join `fw-prod-egress` for the
+configured read-only flight provider; web, database, cache and migration
+containers do not. Adapter redirects stay on `booking.flyfrontier.com`. No
+service publishes a container port. Check that `172.30.247.0/28` is free before deploying.
 If it conflicts, update the subnet and frontend IP in Compose, Nginx and
 `BRIDGE_ADDRESS` in the operations script together.
 
@@ -105,11 +108,12 @@ It probes the private frontend before opening the Nginx listener and verifies
 origin HTTPS using the Origin CA roots. Nginx has automatic restart on
 failure, dedicated log rotation and a configuration test before every reload.
 The Compose service health checks, restart policies, bounded JSON logs and
-persistent PostgreSQL volume apply in production. Redis is disposable. The production override runs
-the fixture worker using the already-built API image. Deployment builds and
-starts services serially on the VPS. Check worker health by confirming that
-its container is running and it logs a successful `fixture_scan`; no external
-notifications are sent by this worker.
+persistent PostgreSQL volume apply in production. Redis is disposable. The
+production override runs the worker using the already-built API image and
+keeps it off public networks. Deployment builds and starts services serially
+on the VPS. Check worker health by confirming that its container is running
+and it logs a successful scan. External notifications remain disabled unless
+separately configured.
 Container health state is monitored separately from restart-on-process-exit.
 
 After activation, verify the Cloudflare edge from a separate network:
@@ -201,20 +205,31 @@ sudo docker compose --project-name farewander-production \
   -f compose.yaml -f compose.production.yaml
 ```
 
-Production still uses fixtures. A live fare provider requires a separate data
-authorization and validation process.
+For an enabled live provider, set `FARE_PROVIDER=frontier_http` in
+`/etc/farewander/production.env`. The default budget is 12 request units per
+minute, at most six route/date operations per search, a 30-minute cache, and a
+12-hour scheduled scan interval. Redis enforces the shared budget and provider
+request lock across API and worker processes. Access refusals stop the
+provider. Results are unofficial Frontier website observations, not an
+endorsement or a booking. The paired one- and two-adult searches indicate the
+reported Standard, Discount Den and GoWild amounts are per person. Missing
+fees remain unknown. GoWild offers may have undisclosed remaining-seat counts
+and are labeled accordingly. Award fares appear only when actual mileage and
+fee fields are returned.
 
 ## Administration and external integrations
 
 The owner-only operations console is at `https://farewander.net/admin` and
 requires the root-managed `ADMIN_TOKEN` from the external production
-environment. The token stays in browser memory. The standard production
-Compose files grant no Docker socket, host access or external network to the
-application containers; database, Redis and worker services remain private.
+environment. The token stays in browser memory. Production Compose grants no
+Docker socket, host access or published ports. Provider egress is limited to
+API and worker containers on the private bridge network; database and Redis
+remain private from inbound traffic.
 The dashboard supports user roles/status, disabled provider configuration,
 scan settings and history, worker health, notification switches/history,
-storage, runtime flags and audit review. Provider activation stays blocked
-until a separately approved runtime adapter is implemented.
+storage, runtime flags and audit review. Provider activation is controlled by
+the root-managed production environment, independently of notification
+configuration.
 
 Email, browser push and Discord integrations remain disabled unless explicitly
 approved. Their protected files belong under
