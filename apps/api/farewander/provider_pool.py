@@ -111,9 +111,12 @@ class ProviderPool:
                                                     True, cached.get("complete", caps.complete_snapshots)))
                     continue
                 request_cost = source.adapter.request_budget(query) if hasattr(source.adapter, "request_budget") else 1
-                if monotonic() < source.retry_at or not self.permitted_cost(source, request_cost):
+                if monotonic() < source.retry_at:
+                    unavailable.append(source.adapter.name)
+                    continue
+                if not self.permitted_cost(source, request_cost):
                     if not caps.demo:
-                        source.last_failure_code = "rate_limited"
+                        source.last_failure_code = "budget_exhausted"
                     unavailable.append(source.adapter.name)
                     continue
                 try:

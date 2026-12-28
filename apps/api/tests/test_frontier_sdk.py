@@ -8,6 +8,7 @@ from farewander.frontier_sdk import FrontierFlightsAdapter, classify_failure
 from farewander.models import Search
 from farewander.providers import ProviderFailure
 from farewander.cache import SearchCache
+from farewander.provider_pool import Capabilities, ProviderPool, Source
 from farewander.runtime_provider import make_provider_pool
 
 
@@ -78,6 +79,38 @@ def test_frontier_access_denial_is_classified_and_not_retried_by_adapter():
     assert caught.value.code == "access_blocked"
     assert "sensitive" not in str(caught.value)
     assert classify_failure(RuntimeError("HTTP 429" )).code == "rate_limited"
+    assert classify_failure(RuntimeError("HTTP 503" )).code == "upstream_server_failure"
+    assert classify_failure(RuntimeError("certificate verify failed")).code == "tls_failure"
+    assert classify_failure(RuntimeError("Temporary failure in name resolution")).code == "dns_failure"
+    assert classify_failure(ImportError("flights missing")).code == "sdk_initialization"
+
+
+def test_sdk_environment_403_is_masked_by_pinned_sdk(monkeypatch):
+    import requests
+    import sys
+    from types import SimpleNamespace
+
+    class Response:
+        status_code = 403
+        text = "denied"
+
+    calls = []
+    monkeypatch.setattr(requests.Session, "get", lambda self, url, **kwargs: (calls.append(url) or Response()))
+    class AuthError(Exception):
+        pass
+
+    def mocked_get_provider(*args, **kwargs):
+        response = requests.Session().get("https://www2.flyfrontier.com/api/environment", timeout=10)
+        if response.status_code != 200:
+            raise AuthError("BFF_SUBSCRIPTION_KEY unavailable from /api/environment")
+
+    monkeypatch.setitem(sys.modules, "flights", SimpleNamespace(get_provider=mocked_get_provider))
+    with pytest.raises(ProviderFailure) as caught:
+        FrontierFlightsAdapter().client()
+    # The pinned SDK's _load_config discards non-200 status and raises AuthError
+    # for the missing key, so status recovery is impossible after process exit.
+    assert calls == ["https://www2.flyfrontier.com/api/environment"]
+    assert caught.value.code == "authentication"
 
 
 def test_frontier_search_is_bounded_and_marks_partial_scans():
@@ -109,6 +142,22 @@ def test_provider_is_opt_in_and_construction_is_network_free(monkeypatch):
     pool, provider, demo = make_provider_pool(SearchCache())
     assert not demo and pool.sources[0].adapter is provider
     assert isinstance(provider, FrontierFlightsAdapter) and provider._client is None
+
+
+def test_live_provider_without_redis_is_budget_denied_before_sdk_initialization():
+    adapter = FrontierFlightsAdapter()
+    pool = ProviderPool(SearchCache(), [Source(
+        adapter, Capabilities(frozenset({"pass", "paid", "award"}), False, 60, 300, False)
+    )])
+    query = Search(origins=["DFW"], destinations=["LAS"], start_date=date(2027, 1, 15),
+                   end_date=date(2027, 1, 15), trip_type="one_way")
+
+    observations, unavailable = pool.observe(query, demo=False)
+
+    assert observations == []
+    assert unavailable == [adapter.name]
+    assert pool.health()[0]["last_failure_code"] == "budget_exhausted"
+    assert adapter._client is None
 
 
 def test_open_destination_search_uses_sdk_route_discovery_with_a_bound():

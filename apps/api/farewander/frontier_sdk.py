@@ -8,6 +8,7 @@ selects this provider and confirms that the access method is permitted.
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import os
+import re
 import time
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -60,7 +61,9 @@ class FrontierFlightsAdapter:
         if self._client is None:
             try:
                 from flights import get_provider
-
+            except Exception:
+                raise ProviderFailure("sdk_initialization") from None
+            try:
                 self._client = get_provider("frontier", timeout=10, request_delay=0.1, max_retries=2)
             except Exception as exc:
                 raise classify_failure(exc) from None
@@ -239,16 +242,37 @@ class FrontierFlightsAdapter:
 
 
 def classify_failure(exc: Exception) -> ProviderFailure:
-    text = str(exc).lower()
-    if "http 403" in text or "http 406" in text:
+    chain, seen = [], set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    text = " ".join(f"{type(item).__name__} {item}" for item in chain).lower()
+    if re.search(r"http\s+(403|406)\b", text):
         return ProviderFailure("access_blocked")
-    if "http 401" in text or "authtoken" in text or "authentication" in text:
+    if re.search(r"http\s+401\b", text) or "authtoken" in text or "authentication" in text:
         return ProviderFailure("authentication")
-    if "http 429" in text or "rate limit" in text:
+    if re.search(r"http\s+429\b", text) or "rate limit" in text:
         return ProviderFailure("rate_limited")
+    if re.search(r"http\s+5\d\d\b", text):
+        return ProviderFailure("upstream_server_failure")
     if "timeout" in text or "timed out" in text:
         return ProviderFailure("timeout")
-    if isinstance(exc, (ConnectionError, OSError)):
+    if any(term in text for term in ("sslerror", "certificate verify failed", "tls handshake")):
+        return ProviderFailure("tls_failure")
+    if any(term in text for term in (
+        "nameresolutionerror", "getaddrinfo failed", "name or service not known",
+        "temporary failure in name resolution",
+    )):
+        return ProviderFailure("dns_failure")
+    if any(isinstance(item, (ImportError, ModuleNotFoundError)) for item in chain):
+        return ProviderFailure("sdk_initialization")
+    if any(type(item).__name__ == "AuthError" for item in chain):
+        return ProviderFailure("authentication")
+    if "unknown provider" in text or any(type(item).__name__ == "FlightsError" for item in chain):
+        return ProviderFailure("sdk_initialization")
+    if any(isinstance(item, (ConnectionError, OSError)) for item in chain):
         return ProviderFailure("network_error")
     if "json" in text or "parse" in text or "schema" in text:
         return ProviderFailure("parse_error")

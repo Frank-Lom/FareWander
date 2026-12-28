@@ -10,7 +10,8 @@ OBSERVED_AT = datetime(2026, 12, 1, tzinfo=UTC)
 
 PROVIDER_FAILURE_CODES = frozenset({
     "access_blocked", "authentication", "rate_limited", "network_error",
-    "timeout", "parse_error", "schema_change", "upstream_error",
+    "budget_exhausted", "sdk_initialization", "dns_failure", "tls_failure",
+    "upstream_server_failure", "timeout", "parse_error", "schema_change", "upstream_error",
 })
 
 
