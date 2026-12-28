@@ -1,5 +1,7 @@
 from datetime import UTC, date, datetime
 from io import BytesIO
+import json
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
@@ -137,7 +139,8 @@ def test_frontier_http_preserves_fare_tiers_segments_party_and_provenance():
     assert request.get_header("User-agent").startswith("FareWander/")
     assert {quote.fare_tier for quote in quotes} == {"standard", "discounted", "go_wild", "award"}
     paid = next(quote for quote in quotes if quote.fare_tier == "standard")
-    assert paid.total == 12000 and paid.capacity == 2
+    assert paid.reported_total_cents == 12000 and paid.total is None
+    assert paid.price_basis == "unknown" and paid.capacity == 2
     assert paid.segments[0].flight_number == "F9 123"
     assert paid.segments[0].operating_carrier == "F9"
     assert len(paid.segments) == 2 and paid.stops == 1
@@ -145,7 +148,7 @@ def test_frontier_http_preserves_fare_tiers_segments_party_and_provenance():
     assert paid.segments[1].arrival == datetime(2026, 12, 29, 19, 45, tzinfo=UTC)
     assert paid.segments[0].taxes_cents is None and paid.segments[0].mandatory_fees_cents is None
     gowild = next(quote for quote in quotes if quote.fare_tier == "go_wild")
-    assert gowild.total == 1875 and gowild.capacity == 3
+    assert gowild.reported_total_cents == 1875 and gowild.total is None and gowild.capacity == 3
     award = next(quote for quote in quotes if quote.fare_mode == "award")
     assert award.miles == 15000 and award.miles_fees_cents == 560
     assert all(quote.source == adapter.name and quote.confidence == "provider_observed" for quote in quotes)
@@ -154,13 +157,19 @@ def test_frontier_http_preserves_fare_tiers_segments_party_and_provenance():
                                     "prices": {}, "award_miles": {}}}
     trips, count = ranked_trips(query, quotes, calendar=calendar)
     assert count == 3
-    assert any(trip.fare_mode == "pass" and trip.total_cents == 3750 for trip in trips)
+    assert any(trip.fare_mode == "pass" and trip.total_cents is None for trip in trips)
     assert calendar[date(2026, 12, 29)]["pass_matches"] == 1
+    assert calendar[date(2026, 12, 29)]["prices"] == {}
 
 
 def test_http_adapter_does_not_claim_gowild_for_insufficient_seat_count():
     quotes = normalize_flights([flight(seats="1 Seat Left!")], "DFW", "LAS", 2,
                                datetime.now(UTC))
+    assert "go_wild" not in {quote.fare_tier for quote in quotes}
+
+
+def test_http_adapter_does_not_claim_gowild_without_reported_remaining_seats():
+    quotes = normalize_flights([flight(seats=None)], "DFW", "LAS", 2, datetime.now(UTC))
     assert "go_wild" not in {quote.fare_tier for quote in quotes}
 
 
@@ -176,6 +185,108 @@ def test_http_adapter_parses_frontier_formatted_local_times_when_iso_fields_are_
     quotes = normalize_flights([row], "DFW", "LAS", 2, datetime.now(UTC))
     assert quotes[0].segments[0].departure == datetime(2026, 12, 29, 14, tzinfo=UTC)
     assert quotes[0].segments[0].arrival == datetime(2026, 12, 29, 16, tzinfo=UTC)
+
+
+def test_sanitized_live_response_normalizes_real_frontier_schema_into_search_calendar_and_matcher():
+    fixture = Path(__file__).parent / "fixtures/frontier_live_20261228_sanitized.json"
+    sample = json.loads(fixture.read_text())
+    observed_at = datetime(2026, 12, 28, 5, 12, tzinfo=UTC)
+    partial = []
+    quotes = normalize_flights(sample["flights"], "DFW", "LAS", 2, observed_at,
+                              travel_date=date.fromisoformat(sample["travel_date"]),
+                              partial_errors=partial)
+
+    assert partial == []
+    assert len(quotes) == 6
+    assert {quote.fare_tier for quote in quotes} == {"standard", "discounted"}
+    assert quotes[0].observed_at == observed_at
+    assert quotes[0].source == "frontier_http_unofficial"
+    assert quotes[0].segments[0].flight_number == "F9 1649"
+    assert quotes[0].segments[0].operating_carrier == "F9"
+    assert quotes[0].reported_total_cents == 18798
+    assert quotes[0].price_basis == "unknown"
+    assert "basis is unverified" in quotes[0].conditions
+    assert quotes[0].segments[0].taxes_cents is None
+    assert quotes[0].segments[0].mandatory_fees_cents is None
+    connection = next(quote for quote in quotes if quote.id.endswith("F9 3283+F9 1019-standard"))
+    assert connection.stops == 1 and len(connection.segments) == 2
+    assert connection.segments[0].arrival == datetime(2026, 12, 28, 13, 52, tzinfo=UTC)
+    assert connection.segments[1].departure == datetime(2026, 12, 28, 15, 23, tzinfo=UTC)
+    assert connection.segments[-1].arrival == datetime(2026, 12, 28, 16, 37, tzinfo=UTC)
+
+    query = Search(origins=["DFW"], destinations=["LAS"], start_date=date(2026, 12, 28),
+                   end_date=date(2026, 12, 28), trip_type="one_way", party=2,
+                   fare_mode="paid")
+    calendar = {date(2026, 12, 28): {"matches": 0, "complete": 0, "pass_matches": 0,
+                                    "prices": {}, "award_miles": {}}}
+    trips, count = ranked_trips(query, quotes, calendar=calendar)
+    assert count == 6 and trips
+    assert calendar[date(2026, 12, 28)]["complete"] == 6
+    assert all(trip.total_cents is None for trip in trips)
+    assert calendar[date(2026, 12, 28)]["prices"] == {}
+
+
+def test_time_only_fields_support_overnights_connections_and_duration_fallback():
+    overnight = {
+        "legs": [
+            {"departureStation": "DFW", "arrivalStation": "LAS", "flightNumber": "99",
+             "carrierCode": "F9", "departureTime": "11:50 PM", "arrivalTime": "12:30 AM",
+             "duration": "02:40:00"},
+        ],
+        "standardFare": 100,
+    }
+    quotes = normalize_flights([overnight], "DFW", "LAS", 1,
+                               datetime(2026, 12, 28, tzinfo=UTC), travel_date=date(2026, 12, 28))
+    segment = quotes[0].segments[0]
+    assert segment.departure == datetime(2026, 12, 29, 5, 50, tzinfo=UTC)
+    assert segment.arrival == datetime(2026, 12, 29, 8, 30, tzinfo=UTC)
+
+    connection = {
+        "legs": [
+            {"departureStation": "DFW", "arrivalStation": "DEN", "flightNumber": 1,
+             "carrierCode": "F9", "departureTime": "10:00 PM", "arrivalTime": "11:00 PM"},
+            {"departureStation": "DEN", "arrivalStation": "LAS", "flightNumber": 2,
+             "carrierCode": "F9", "departureTime": "12:15 AM", "arrivalTime": "1:00 AM"},
+        ],
+        "standardFare": 100,
+    }
+    quotes = normalize_flights([connection], "DFW", "LAS", 1,
+                               datetime(2026, 12, 28, tzinfo=UTC), travel_date=date(2026, 12, 28))
+    assert quotes[0].segments[0].arrival == datetime(2026, 12, 29, 6, 0, tzinfo=UTC)
+    assert quotes[0].segments[1].departure == datetime(2026, 12, 29, 7, 15, tzinfo=UTC)
+
+    duration_only = {"legs": [{"departureStation": "DFW", "arrivalStation": "LAS",
+                               "flightNumber": 3, "carrierCode": "F9",
+                               "departureTime": "8:00 AM", "duration": "3 hrs 5 min"}],
+                     "standardFare": 100}
+    quotes = normalize_flights([duration_only], "DFW", "LAS", 1,
+                               datetime(2026, 12, 28, tzinfo=UTC), travel_date=date(2026, 12, 28))
+    assert quotes[0].segments[0].arrival == datetime(2026, 12, 28, 17, 5, tzinfo=UTC)
+    assert "calculated from listed leg durations" in quotes[0].conditions
+
+
+def test_malformed_individual_itinerary_is_skipped_with_partial_coverage_preserved():
+    valid = flight()
+    invalid = flight()
+    invalid["legs"][0]["arrivalDate"] = "not a timestamp"
+    invalid["legs"][0]["arrivalDateFormatted"] = "not a time"
+    errors = []
+    quotes = normalize_flights([invalid, valid], "DFW", "LAS", 1,
+                               datetime.now(UTC), travel_date=date(2026, 12, 29),
+                               partial_errors=errors)
+    assert quotes
+    assert len(quotes) == 4
+    assert errors == ["leg.arrivalDate/formatted-time"]
+
+    adapter = FrontierHTTPAdapter(max_operations=1,
+                                  opener_factory=lambda: Opener(Response(page([invalid, valid]))))
+    query = Search(origins=["DFW"], destinations=["LAS"], start_date=date(2026, 12, 29),
+                   end_date=date(2026, 12, 29), trip_type="one_way")
+    accepted = adapter.search(query)
+    assert len(accepted) == 4
+    assert adapter.health()["last_partial"] is True
+    assert adapter.health()["last_diagnostic"]["partial_coverage"] is True
+    assert adapter.health()["last_diagnostic"]["malformed_itineraries"] == 1
 
 
 @pytest.mark.parametrize(("status", "code"), [

@@ -1,4 +1,5 @@
 from datetime import UTC, date, datetime, time
+from decimal import Decimal, ROUND_HALF_UP
 from enum import StrEnum
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -27,6 +28,7 @@ AIRPORTS = [
         ("LGA", "New York · LaGuardia", "America/New_York"),
         ("EWR", "Newark", "America/New_York"),
         ("DEN", "Denver", "America/Denver"),
+        ("PHX", "Phoenix", "America/Phoenix"),
         ("MCO", "Orlando", "America/New_York"),
     ]
 ]
@@ -90,7 +92,7 @@ class Quote(Model):
     miles: int | None = Field(default=None, ge=0)
     miles_fees_cents: int | None = Field(default=None, ge=0)
     stops: int | None = Field(default=None, ge=0, le=3)
-    price_basis: Literal["per_person"] = "per_person"
+    price_basis: Literal["per_person", "party_total", "unknown"] = "per_person"
     capacity: int = Field(ge=0)
     return_status: ReturnStatus = ReturnStatus.ELIGIBLE
     source: str = "fixture"
@@ -109,6 +111,11 @@ class Quote(Model):
     @property
     def total(self):
         if self.reported_total_cents is not None:
+            if self.price_basis == "unknown":
+                return None
+            if self.price_basis == "party_total":
+                return int((Decimal(self.reported_total_cents) / Decimal(self.capacity)).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP)) if self.capacity else None
             return self.reported_total_cents
         totals = [s.total for s in self.segments]
         return None if None in totals else sum(totals)

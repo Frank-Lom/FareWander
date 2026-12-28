@@ -10,7 +10,7 @@ import json
 import re
 import threading
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -61,7 +61,7 @@ def parse_seats(value):
     return int(match.group()) if match else None
 
 
-def parse_flightdata(page):
+def parse_flightdata(page, partial_errors=None):
     if isinstance(page, bytes):
         page = page.decode("utf-8", errors="replace")
     match = FLIGHTDATA_RE.search(page or "")
@@ -87,59 +87,105 @@ def parse_flightdata(page):
     flights = []
     for journey in journeys:
         if not isinstance(journey, dict) or "flights" not in journey:
-            raise ProviderFailure("response_schema_failure", stage="flight_search", status_code=200,
-                                  missing_fields=["journeys[].flights"])
+            if partial_errors is None:
+                raise ProviderFailure("response_schema_failure", stage="flight_search", status_code=200,
+                                      missing_fields=["journeys[].flights"])
+            partial_errors.append("journeys[].flights")
+            continue
         if journey.get("isReturnTrip"):
             continue
         entries = journey["flights"]
         if entries is None:
             continue
         if not isinstance(entries, list):
-            raise ProviderFailure("response_schema_failure", stage="flight_search", status_code=200,
-                                  missing_fields=["journeys[].flights"])
+            if partial_errors is None:
+                raise ProviderFailure("response_schema_failure", stage="flight_search", status_code=200,
+                                      missing_fields=["journeys[].flights"])
+            partial_errors.append("journeys[].flights")
+            continue
         flights.extend(entries)
     return flights
 
 
-def _datetime(raw, formatted, airport, field):
-    from zoneinfo import ZoneInfo
-
-    zone = ZONES.get(airport)
-    patterns = (
+def _parse_time_value(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        pass
+    for pattern in (
         "%m/%d/%Y %I:%M %p", "%m/%d/%Y %I:%M:%S %p", "%m/%d/%y %I:%M %p",
         "%b %d, %Y %I:%M %p", "%a, %b %d, %Y %I:%M %p",
         "%A, %B %d, %Y %I:%M %p",
-    )
-    for value in (raw, formatted):
-        if not isinstance(value, str):
-            continue
-        parsed = None
+    ):
         try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return datetime.strptime(value, pattern)
         except ValueError:
-            for pattern in patterns:
-                try:
-                    parsed = datetime.strptime(value.strip(), pattern)
-                    break
-                except ValueError:
-                    continue
+            continue
+    for pattern in ("%I:%M %p", "%I:%M:%S %p", "%H:%M", "%H:%M:%S"):
+        try:
+            parsed = datetime.strptime(value, pattern)
+            return datetime.combine(date.min, parsed.time())
+        except ValueError:
+            continue
+    return None
+
+
+def _datetime(raw, formatted, airport, field, *, base_date=None, after=None):
+    from zoneinfo import ZoneInfo
+
+    zone = ZONES.get(airport)
+    if not zone:
+        raise ProviderFailure("response_schema_failure", stage="flight_search",
+                              missing_fields=[f"{field}/airport-timezone"])
+    for value in (raw, formatted):
+        parsed = _parse_time_value(value)
         if parsed is None:
             continue
-        if parsed.tzinfo is None:
-            if not zone:
+        time_only = parsed.date() == date.min
+        if time_only:
+            if base_date is None:
                 continue
+            parsed = datetime.combine(base_date, parsed.time())
+        if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=ZoneInfo(zone))
-        return parsed.astimezone(UTC)
+        candidate = parsed.astimezone(UTC)
+        if after is not None and candidate <= after:
+            if not time_only:
+                continue
+            parsed += timedelta(days=1)
+            candidate = parsed.astimezone(UTC)
+        if after is None or candidate > after:
+            return candidate
     raise ProviderFailure("parse_error", stage="flight_search",
                           missing_fields=[f"{field}/formatted-time"])
 
 
-def _segment_rows(flight, requested_origin, requested_destination):
+def _duration(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    match = re.fullmatch(r"(?:(\d+):)?(\d{1,2}):(\d{2})", value)
+    if match:
+        hours, minutes, seconds = match.groups()
+        return timedelta(hours=int(hours or 0), minutes=int(minutes), seconds=int(seconds))
+    match = re.fullmatch(r"(?:(\d+)\s*hr?s?\s*)?(?:(\d+)\s*min(?:ute)?s?)?", value,
+                         flags=re.IGNORECASE)
+    if match and any(match.groups()):
+        return timedelta(hours=int(match.group(1) or 0), minutes=int(match.group(2) or 0))
+    return None
+
+
+def _segment_rows(flight, requested_origin, requested_destination, travel_date):
     legs = flight.get("legs")
     if not isinstance(legs, list) or not legs:
         raise ProviderFailure("response_schema_failure", stage="flight_search",
                               missing_fields=["flight.legs"])
     segments = []
+    previous_arrival = None
+    arrival_derived = False
     for leg in legs:
         if not isinstance(leg, dict):
             raise ProviderFailure("response_schema_failure", stage="flight_search",
@@ -151,83 +197,126 @@ def _segment_rows(flight, requested_origin, requested_destination):
         if not origin or not destination or not number:
             raise ProviderFailure("response_schema_failure", stage="flight_search",
                                   missing_fields=["leg.departureStation", "leg.arrivalStation", "leg.flightNumber"])
+        from zoneinfo import ZoneInfo
+        origin_zone = ZONES.get(origin)
+        destination_zone = ZONES.get(destination)
+        if not origin_zone or not destination_zone:
+            missing = []
+            if not origin_zone:
+                missing.append("leg.departureStation.timezone")
+            if not destination_zone:
+                missing.append("leg.arrivalStation.timezone")
+            raise ProviderFailure("response_schema_failure", stage="flight_search",
+                                  missing_fields=missing)
+        departure_base = travel_date
+        if previous_arrival is not None:
+            departure_base = previous_arrival.astimezone(ZoneInfo(origin_zone)).date()
+        departure = _datetime(
+            leg.get("departureDate"),
+            leg.get("departureDateFormatted") or leg.get("departureTime"),
+            origin, "leg.departureDate", base_date=departure_base, after=previous_arrival)
+        arrival_raw = leg.get("arrivalDate")
+        arrival_formatted = leg.get("arrivalDateFormatted") or leg.get("arrivalTime")
+        arrival_base = departure.astimezone(ZoneInfo(destination_zone)).date()
+        try:
+            arrival = _datetime(arrival_raw, arrival_formatted, destination,
+                                "leg.arrivalDate", base_date=arrival_base, after=departure)
+        except ProviderFailure:
+            duration = _duration(leg.get("duration"))
+            if arrival_raw or arrival_formatted or duration is None:
+                raise
+            arrival = departure + duration
+            arrival_derived = True
         segments.append(Segment(
             origin=origin, destination=destination,
-            departure=_datetime(leg.get("departureDate"), leg.get("departureDateFormatted"), origin,
-                                "leg.departureDate"),
-            arrival=_datetime(leg.get("arrivalDate"), leg.get("arrivalDateFormatted"), destination,
-                              "leg.arrivalDate"),
+            departure=departure,
+            arrival=arrival,
             flight_number=f"{carrier} {number}", operating_carrier=carrier,
             base_cents=0, taxes_cents=None, mandatory_fees_cents=None,
         ))
+        previous_arrival = arrival
     if segments[0].origin != requested_origin or segments[-1].destination != requested_destination:
         raise ProviderFailure("response_schema_failure", stage="flight_search",
                               missing_fields=["flight.route_identity"])
-    return segments
+    return segments, arrival_derived
 
 
-def normalize_flights(flights, origin, destination, party, observed_at):
+def normalize_flights(flights, origin, destination, party, observed_at, *, travel_date=None,
+                      partial_errors=None):
     quotes = []
     for flight in flights:
         if not isinstance(flight, dict):
-            raise ProviderFailure("response_schema_failure", stage="flight_search",
-                                  missing_fields=["journeys[].flights[]"])
-        segments = _segment_rows(flight, origin, destination)
-        stops = max(0, len(segments) - 1)
-        flight_number = "+".join(s.flight_number for s in segments)
-        seats = parse_seats(flight.get("goWildFareSeatsRemaining"))
-        common = {
-            "segments": segments, "stops": stops, "capacity": party,
-            "return_status": ReturnStatus.UNKNOWN,
-            "source": "frontier_http_unofficial", "confidence": "provider_observed",
-            "observed_at": observed_at, "currency": "USD",
-            "conditions": "Unofficial Frontier website observation; not endorsed by Frontier. "
-                          "Requested party size was included. Taxes, fees and baggage may be incomplete; "
-                          "recheck directly. Not a booking.",
-        }
-        for fare_key, tier, mode in (
-            ("standardFare", "standard", "paid"),
-            ("discountDenFare", "discounted", "paid"),
-        ):
-            try:
-                amount = money_cents(flight.get(fare_key))
-            except ProviderFailure:
-                raise ProviderFailure("parse_error", stage="flight_search",
-                                      missing_fields=[fare_key]) from None
-            if amount is not None:
-                quotes.append(Quote(
-                    id=f"{origin}-{destination}-{segments[0].departure.date()}-{flight_number}-{tier}",
-                    fare_mode=mode, fare_tier=tier, reported_total_cents=amount,
-                    price_basis="per_person", **common,
-                ))
+            if partial_errors is None:
+                raise ProviderFailure("response_schema_failure", stage="flight_search",
+                                      missing_fields=["journeys[].flights[]"])
+            partial_errors.append("journeys[].flights[]")
+            continue
         try:
-            gowild = money_cents(flight.get("goWildFare")) if flight.get("isGoWildFareEnabled") else None
+            quotes.extend(_normalize_flight(
+                flight, origin, destination, party, observed_at, travel_date or observed_at.date()))
+        except ProviderFailure as exc:
+            if partial_errors is None:
+                raise
+            partial_errors.extend(exc.diagnostic.get("missing_fields", []) or ["itinerary"])
+            continue
+    return quotes
+
+
+def _normalize_flight(flight, origin, destination, party, observed_at, travel_date):
+    segments, arrival_derived = _segment_rows(flight, origin, destination, travel_date)
+    stops = max(0, len(segments) - 1)
+    flight_number = "+".join(segment.flight_number for segment in segments)
+    seats = parse_seats(flight.get("goWildFareSeatsRemaining"))
+    common = {
+        "segments": segments, "stops": stops, "capacity": party,
+        "return_status": ReturnStatus.UNKNOWN,
+        "source": "frontier_http_unofficial", "confidence": "provider_observed",
+        "observed_at": observed_at, "currency": "USD",
+        "conditions": "Unofficial Frontier website observation; not endorsed by Frontier. "
+                      "Requested party size was included. Taxes, fees and baggage may be incomplete; "
+                      "fare amount basis is unverified; recheck directly. Not a booking."
+                      + (" Arrival times were calculated from listed leg durations." if arrival_derived else ""),
+    }
+    quotes = []
+    for fare_key, tier, mode in (("standardFare", "standard", "paid"),
+                                 ("discountDenFare", "discounted", "paid")):
+        try:
+            amount = money_cents(flight.get(fare_key))
         except ProviderFailure:
             raise ProviderFailure("parse_error", stage="flight_search",
-                                  missing_fields=["goWildFare"]) from None
-        if gowild is not None and (seats is None or seats >= party):
+                                  missing_fields=[fare_key]) from None
+        if amount is not None:
             quotes.append(Quote(
-                id=f"{origin}-{destination}-{segments[0].departure.date()}-{flight_number}-go_wild",
-                fare_mode="pass", fare_tier="go_wild", reported_total_cents=gowild,
-                price_basis="per_person", capacity=seats if seats is not None else party,
-                **{key: value for key, value in common.items() if key != "capacity"},
+                id=f"{origin}-{destination}-{segments[0].departure.date()}-{flight_number}-{tier}",
+                fare_mode=mode, fare_tier=tier, reported_total_cents=amount,
+                price_basis="unknown", **common,
             ))
+    try:
+        gowild = money_cents(flight.get("goWildFare")) if flight.get("isGoWildFareEnabled") else None
+    except ProviderFailure:
+        raise ProviderFailure("parse_error", stage="flight_search", missing_fields=["goWildFare"]) from None
+    if gowild is not None and seats is not None and seats >= party:
+        quotes.append(Quote(
+            id=f"{origin}-{destination}-{segments[0].departure.date()}-{flight_number}-go_wild",
+            fare_mode="pass", fare_tier="go_wild", reported_total_cents=gowild,
+            price_basis="unknown", capacity=seats,
+            **{key: value for key, value in common.items() if key != "capacity"},
+        ))
+    try:
+        miles = miles_amount(flight.get("milesFare"))
+    except ProviderFailure:
+        raise ProviderFailure("parse_error", stage="flight_search", missing_fields=["milesFare"]) from None
+    if miles is not None:
         try:
-            miles = miles_amount(flight.get("milesFare"))
+            fees = money_cents(flight.get("milesFees"))
         except ProviderFailure:
             raise ProviderFailure("parse_error", stage="flight_search",
-                                  missing_fields=["milesFare"]) from None
-        if miles is not None:
-            try:
-                fees = money_cents(flight.get("milesFees"))
-            except ProviderFailure:
-                raise ProviderFailure("parse_error", stage="flight_search",
-                                      missing_fields=["milesFees"]) from None
-            quotes.append(Quote(
-                id=f"{origin}-{destination}-{segments[0].departure.date()}-{flight_number}-award",
-                fare_mode="award", fare_tier="award", miles=miles, miles_fees_cents=fees,
-                reported_total_cents=fees, price_basis="per_person", **common,
-            ))
+                                  missing_fields=["milesFees"]) from None
+        quotes.append(Quote(
+            id=f"{origin}-{destination}-{segments[0].departure.date()}-{flight_number}-award",
+            fare_mode="award", fare_tier="award", miles=miles, miles_fees_cents=fees,
+            reported_total_cents=fees, price_basis="unknown", **common,
+        ))
     return quotes
 
 
@@ -355,7 +444,13 @@ class FrontierHTTPAdapter:
         except Exception:
             raise ProviderFailure("parse_error", stage=stage, status_code=status) from None
         try:
-            flights = parse_flightdata(page)
+            partial_errors = []
+            flights = parse_flightdata(page, partial_errors=partial_errors)
+            self.last_partial = self.last_partial or bool(partial_errors)
+            self.last_diagnostic = {**diagnostic, "partial_coverage": bool(partial_errors),
+                                    "partial_fields": sorted(set(partial_errors))[:16]}
+            if not flights and partial_errors:
+                fail("response_schema_failure")
         except ProviderFailure as exc:
             exc.diagnostic["content_type"] = diagnostic["content_type"]
             exc.diagnostic["response_bytes"] = diagnostic["response_bytes"]
@@ -383,7 +478,23 @@ class FrontierHTTPAdapter:
                 self.last_operation_count += 1
                 flights = self._fetch(origin, destination, travel_date, query.party)
                 try:
-                    quotes.extend(normalize_flights(flights, origin, destination, query.party, observed_at))
+                    partial_errors = []
+                    normalized = normalize_flights(
+                        flights, origin, destination, query.party, observed_at,
+                        travel_date=travel_date, partial_errors=partial_errors)
+                    if partial_errors:
+                        self.last_partial = True
+                        current = self.last_diagnostic or {}
+                        current["partial_coverage"] = True
+                        current["malformed_itineraries"] = len(partial_errors)
+                        current["partial_fields"] = sorted(set(partial_errors))[:16]
+                        self.last_diagnostic = current
+                    if flights and not normalized and partial_errors:
+                        raise ProviderFailure(
+                            "response_schema_failure", stage="flight_search",
+                            status_code=(self.last_diagnostic or {}).get("http_status"),
+                            missing_fields=sorted(set(partial_errors))[:16])
+                    quotes.extend(normalized)
                 except ProviderFailure as exc:
                     diagnostic = self.last_diagnostic or {}
                     if exc.diagnostic.get("http_status") is None:

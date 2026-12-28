@@ -1,0 +1,95 @@
+{
+  "sample_kind": "sanitized_live_response_excerpt",
+  "source": "Frontier public booking page via one ordinary read-only HTTP GET; unofficial and not endorsed",
+  "route": "DFW-LAS",
+  "travel_date": "2026-12-28",
+  "requested_adults": 2,
+  "retrieved_at_utc_date": "2026-12-28",
+  "retrieved_at_precision": "The one-off request was not timestamped to seconds; only its UTC date was retained.",
+  "fields_retained": "Fare tier fields, seat count, stop count, duration, flight identifiers, carriers, route stations, raw airport-local timestamps and time-only display strings. Other response fields and page content were discarded.",
+  "flights": [
+    {
+      "stopCount": 0,
+      "stopsText": "Nonstop",
+      "duration": "3 hrs 6 min",
+      "standardFare": 187.98,
+      "discountDenFare": 186.98,
+      "isGoWildFareEnabled": false,
+      "goWildFare": -1.0,
+      "goWildFareSeatsRemaining": null,
+      "milesFare": 0.0,
+      "legs": [
+        {
+          "departureStation": "DFW",
+          "arrivalStation": "LAS",
+          "flightNumber": 1649,
+          "carrierCode": "F9",
+          "departureDate": "2026-12-28T18:49:00",
+          "departureDateFormatted": "6:49 PM",
+          "arrivalDate": "2026-12-28T19:55:00",
+          "arrivalDateFormatted": "7:55 PM",
+          "duration": "03:06:00"
+        }
+      ]
+    },
+    {
+      "stopCount": 0,
+      "stopsText": "Nonstop",
+      "duration": "2 hrs 59 min",
+      "standardFare": 149.98,
+      "discountDenFare": 148.98,
+      "isGoWildFareEnabled": false,
+      "goWildFare": -1.0,
+      "goWildFareSeatsRemaining": null,
+      "milesFare": 0.0,
+      "legs": [
+        {
+          "departureStation": "DFW",
+          "arrivalStation": "LAS",
+          "flightNumber": 3885,
+          "carrierCode": "F9",
+          "departureDate": "2026-12-28T22:35:00",
+          "departureDateFormatted": "10:35 PM",
+          "arrivalDate": "2026-12-28T23:34:00",
+          "arrivalDateFormatted": "11:34 PM",
+          "duration": "02:59:00"
+        }
+      ]
+    },
+    {
+      "stopCount": 1,
+      "stopsText": "1 Stop PHX",
+      "duration": "5 hrs 26 min",
+      "standardFare": 404.36,
+      "discountDenFare": 402.36,
+      "isGoWildFareEnabled": false,
+      "goWildFare": -1.0,
+      "goWildFareSeatsRemaining": null,
+      "milesFare": 0.0,
+      "legs": [
+        {
+          "departureStation": "DFW",
+          "arrivalStation": "PHX",
+          "flightNumber": 3283,
+          "carrierCode": "F9",
+          "departureDate": "2026-12-28T05:11:00",
+          "departureDateFormatted": "5:11 AM",
+          "arrivalDate": "2026-12-28T06:52:00",
+          "arrivalDateFormatted": "6:52 AM",
+          "duration": "02:41:00"
+        },
+        {
+          "departureStation": "PHX",
+          "arrivalStation": "LAS",
+          "flightNumber": 1019,
+          "carrierCode": "F9",
+          "departureDate": "2026-12-28T08:23:00",
+          "departureDateFormatted": "8:23 AM",
+          "arrivalDate": "2026-12-28T08:37:00",
+          "arrivalDateFormatted": "8:37 AM",
+          "duration": "01:14:00"
+        }
+      ]
+    }
+  ]
+}
