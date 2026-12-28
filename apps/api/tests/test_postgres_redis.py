@@ -18,7 +18,7 @@ def test_postgres_migration_persistence_and_redis(monkeypatch):
     subprocess.run([sys.executable, "-m", "alembic", "check"], check=True, cwd=Path(__file__).parents[1])
     engine, sessions = make_database(url)
     with sessions() as db:
-        assert db.scalar(text("SELECT version_num FROM alembic_version")) == "0003"
+        assert db.scalar(text("SELECT version_num FROM alembic_version")) == "0004"
         user = User(id="integration", username="integration", password="not-a-real-password")
         db.add(user)
         db.commit()
@@ -33,3 +33,4 @@ def test_postgres_migration_persistence_and_redis(monkeypatch):
     cache.put(key, {"demo": True})
     assert SearchCache(os.environ["TEST_REDIS_URL"]).get(key) == {"demo": True}
     cache.redis.delete(key)
+79b25376962be25c1ce44de5dbe94f557b1f5e14
