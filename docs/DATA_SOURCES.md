@@ -97,3 +97,45 @@ paid-fare vendor in parallel. Verify real redacted payloads and obtain
 separate scopes for search, display, alerts and retention before enabling
 either. No authenticated provider calls, purchases, tests against private
 endpoints, or supplier outreach were performed in this round.
+
+## Round 6 repository review · 2026-12-28
+
+`TBURK0/Fare-scraper` at `c948ce1` is MIT licensed and lightweight (stdlib
+HTTP plus optional `fast-flights`/Playwright). Its Frontier adapter makes
+anonymous GETs to `booking.flyfrontier.com/Flight/InternalSelect`, parses the
+embedded `FlightData`, and documents one successful CVG–FLL run on Dec 9.
+The source maps standard fare and GoWild fields, but its normalized rows do
+not retain Discount Den, award miles, taxes/fees, seat count or complete
+segments; requests are hard-coded for one adult. The repository's MIT license
+covers its code, not permission to automate Frontier's site. Frontier's
+current [Terms of Use](https://www.flyfrontier.com/legal/terms-of-use) prohibit
+automated collection from its websites and web applications. The adapter is
+therefore not an authorized FareWander provider and must not be run or
+integrated without Frontier's written exception or a separately supported
+feed. Its example payloads are not a substitute for that permission.
+
+The newer `IbrahimKhan12/flights-cli` is also MIT licensed. Its `f9` source
+uses the same Frontier booking-page data and proxy exits, so it does not solve
+the access issue; do not reuse that path. Its Kiwi MCP source can return paid
+itineraries but no GoWild, Discount Den or award entitlement. Kiwi documents
+the MCP for assistant search and booking links, not as a FareWander supplier
+agreement; obtain supplier approval before running it as a production
+multi-user provider. Its PointsYeah award source requires a key/subscription.
+
+The other reviewed Frontier watchers use the same website data. Several lack
+a reuse license; some disclose automated scans, browser/TLS impersonation,
+block recovery or multi-runner/IP spreading. Do not copy those implementations
+or treat their published snapshots as licensed inventory. In particular,
+`rohanthomas1202/gowild-ios-widget` says in its README that its scan workflow
+automates Frontier scraping contrary to Frontier's terms; its Dec 27
+`deals.json` is a third-party snapshot, not a supported live feed, and is not
+used by FareWander. The existing account-scoped user-submitted observation
+path remains available and explicitly unverified; no provider-verified
+GoWild data source has been established.
+
+**Activation gate:** the owner must obtain written Frontier authorization
+covering the exact automated endpoint/method, party-level GoWild inventory,
+redisplay, shared caching, history, notifications and 12-hour monitoring, or
+provide an authorized feed/credential package. Until then, keep the production
+provider on fixtures and scheduled live scanning disabled. This review made
+no Frontier or Kiwi search requests and made no subscription purchases.

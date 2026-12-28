@@ -11,28 +11,18 @@ OBSERVED_AT = datetime(2026, 12, 1, tzinfo=UTC)
 PROVIDER_FAILURE_CODES = frozenset({
     "access_blocked", "authentication", "rate_limited", "network_error",
     "budget_exhausted", "sdk_initialization", "dns_failure", "tls_failure",
-    "upstream_server_failure", "configuration_missing", "response_schema_failure",
-    "timeout", "parse_error", "schema_change", "upstream_error",
+    "upstream_server_failure", "timeout", "parse_error", "schema_change", "upstream_error",
 })
 
 
 class ProviderFailure(Exception):
-    """Typed failure with only explicitly sanitized diagnostic fields."""
+    """Safe, typed upstream failure. Details are deliberately never surfaced."""
 
-    def __init__(self, code: str, *, stage=None, status_code=None, retry_after=None,
-                 content_type=None, response_bytes=None, missing_fields=None):
+    def __init__(self, code: str):
         if code not in PROVIDER_FAILURE_CODES:
             raise ValueError("Unsupported provider failure code")
         super().__init__(code)
         self.code = code
-        self.diagnostic = {
-            "stage": stage[:64] if isinstance(stage, str) else None,
-            "http_status": status_code if isinstance(status_code, int) and 100 <= status_code <= 599 else None,
-            "retry_after": retry_after[:128] if isinstance(retry_after, str) else None,
-            "content_type": content_type[:128] if isinstance(content_type, str) else None,
-            "response_bytes": response_bytes if isinstance(response_bytes, int) and response_bytes >= 0 else None,
-            "missing_fields": [field[:80] for field in (missing_fields or []) if isinstance(field, str)][:8],
-        }
 
 
 class Provider(Protocol):

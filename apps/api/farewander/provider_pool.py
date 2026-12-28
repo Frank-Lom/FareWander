@@ -31,7 +31,6 @@ class Source:
     last_success: str | None = None
     last_failure: str | None = None
     last_failure_code: str | None = None
-    last_diagnostic: dict | None = None
     failures: int = 0
     retry_at: float = 0
     requests: int = 0
@@ -118,11 +117,6 @@ class ProviderPool:
                 if not self.permitted_cost(source, request_cost):
                     if not caps.demo:
                         source.last_failure_code = "budget_exhausted"
-                        source.last_diagnostic = {
-                            "stage": "request_budget", "http_status": None,
-                            "retry_after": None, "content_type": None,
-                            "response_bytes": None, "missing_fields": [],
-                        }
                     unavailable.append(source.adapter.name)
                     continue
                 try:
@@ -144,7 +138,6 @@ class ProviderPool:
                     source.requests += 1
                     source.last_failure = now.isoformat()
                     source.last_failure_code = exc.code
-                    source.last_diagnostic = exc.diagnostic
                     source.retry_at = monotonic() + min(300, 2 ** min(source.failures, 8))
                     unavailable.append(source.adapter.name)
                     continue
@@ -154,9 +147,6 @@ class ProviderPool:
                     source.requests += 1
                     source.last_failure = now.isoformat()
                     source.last_failure_code = "upstream_error"
-                    source.last_diagnostic = {"stage": "provider", "http_status": None,
-                                              "retry_after": None, "content_type": None,
-                                              "response_bytes": None, "missing_fields": []}
                     source.retry_at = monotonic() + min(300, 2 ** min(source.failures, 8))
                     unavailable.append(source.adapter.name)
                     continue
@@ -165,7 +155,6 @@ class ProviderPool:
                 complete = caps.complete_snapshots and not getattr(source.adapter, "last_partial", False)
                 source.last_success = fetched
                 source.last_failure_code = None
-                source.last_diagnostic = None
                 source.failures = 0
                 source.retry_at = 0
                 self.cache.put(key, {"fetched_at": fetched, "expires_at": expires, "complete": complete,
@@ -180,7 +169,6 @@ class ProviderPool:
                  "requests_per_minute": s.capabilities.requests_per_minute,
                  "ttl_seconds": s.capabilities.ttl_seconds, "last_success": s.last_success,
                  "last_failure": s.last_failure, "last_failure_code": s.last_failure_code,
-                 "last_diagnostic": s.last_diagnostic,
                  "consecutive_failures": s.failures,
                  "backing_off": monotonic() < s.retry_at, "requests": s.requests,
                  "errors": s.errors, "cache_hits": s.cache_hits,
