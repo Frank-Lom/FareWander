@@ -4,6 +4,7 @@ import json
 import os
 import time
 from datetime import UTC, datetime, timedelta
+import redis
 from sqlalchemy import delete, func, select
 from .cache import SearchCache
 from .delivery import drain_deliveries, queue_for_wish
@@ -15,6 +16,11 @@ from .notifications import enqueue, preview
 from .runtime_provider import make_provider_pool
 from .storage import (AdminAudit, AlertEvent, DiscordChannel, RuntimeSetting, ScanRun, Session,
                       Wish, WorkerState, make_database)
+
+
+def blocking_redis_client(url):
+    """Give BLPOP a read timeout longer than its blocking timeout."""
+    return redis.Redis.from_url(url, socket_connect_timeout=0.3, socket_timeout=35) if url else None
 
 
 def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, history_days=30):
@@ -101,7 +107,9 @@ def main():
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
     _, sessions = make_database()
-    cache = SearchCache(os.getenv("REDIS_URL"))
+    redis_url = os.getenv("REDIS_URL")
+    cache = SearchCache(redis_url)
+    blocking_redis = blocking_redis_client(redis_url)
     pool, _, _ = make_provider_pool(cache)
     failures = 0
     next_scan = time.monotonic()
@@ -118,8 +126,8 @@ def main():
             if requested_id is None and now_mono < next_scan:
                 stage = "wait_for_request"
                 remaining = max(1, int(next_scan - now_mono))
-                if cache.redis:
-                    cache.redis.blpop("farewander:scan:requests", timeout=min(30, remaining))
+                if blocking_redis:
+                    blocking_redis.blpop("farewander:scan:requests", timeout=min(30, remaining))
                 else:
                     time.sleep(min(30, remaining))
                 with sessions() as db:
