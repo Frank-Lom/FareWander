@@ -53,6 +53,7 @@ class Segment(Model):
     departure: datetime
     arrival: datetime
     flight_number: str
+    operating_carrier: str | None = None
     base_cents: int = Field(ge=0)
     taxes_cents: int | None = Field(default=None, ge=0)
     mandatory_fees_cents: int | None = Field(default=None, ge=0)

@@ -205,7 +205,7 @@ def create_app(database_url=None):
                   "unavailable_sources": unavailable,
                   "notice": ("DEMO — synthetic examples, not live or bookable fares. Unknown fees are not zero."
                              if app.state.demo else
-                             "Unofficial Frontier SDK observations. Search coverage may be partial; prices and GoWild eligibility can change. Recheck directly with Frontier. Not a booking.")}
+                             "Unofficial Frontier website observations; not endorsed by Frontier. Search coverage may be partial, and prices or GoWild eligibility can change. Recheck directly with Frontier. Not a booking.")}
         if not unavailable:
             app.state.cache.put(key, result)
         app.state.metrics["last_success"] = now

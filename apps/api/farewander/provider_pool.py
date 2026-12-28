@@ -1,9 +1,11 @@
 """Shared quote lookup. Providers must be explicitly registered by the operator."""
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from math import ceil
 from hashlib import sha256
 from threading import Lock
-from time import monotonic
+from time import monotonic, time as wall_time
+from email.utils import parsedate_to_datetime
 
 from pydantic import TypeAdapter
 from redis.exceptions import RedisError
@@ -32,6 +34,7 @@ class Source:
     last_failure: str | None = None
     last_failure_code: str | None = None
     last_diagnostic: dict | None = None
+    access_blocked: bool = False
     failures: int = 0
     retry_at: float = 0
     requests: int = 0
@@ -92,6 +95,47 @@ class ProviderPool:
         except RedisError:
             return False
 
+    def _blocked(self, source):
+        if source.access_blocked:
+            return True
+        if self.cache.redis is None:
+            return False
+        try:
+            source.access_blocked = bool(self.cache.redis.get(
+                f"farewander:provider:blocked:{source.adapter.name}"))
+        except RedisError:
+            return False
+        return source.access_blocked
+
+    def _persist_block(self, source, code):
+        source.access_blocked = True
+        if self.cache.redis is not None:
+            try:
+                # No TTL: an explicit refusal requires an operator to clear this key.
+                self.cache.redis.set(f"farewander:provider:blocked:{source.adapter.name}", code)
+            except RedisError:
+                pass
+
+    def _retry_waiting(self, source):
+        if monotonic() < source.retry_at:
+            return True
+        if self.cache.redis is None:
+            return False
+        key = f"farewander:provider:retry_until:{source.adapter.name}"
+        try:
+            value = self.cache.redis.get(key)
+            if value is None:
+                return False
+            until = float(value)
+            remaining = until - wall_time()
+            if remaining > 0:
+                source.retry_at = monotonic() + remaining
+                return True
+            self.cache.redis.delete(key)
+        except (RedisError, TypeError, ValueError):
+            return False
+        return False
+
     def observe(self, query: Search, *, demo: bool):
         observations, unavailable = [], []
         fare_modes = {"pass", "paid"} if query.fare_mode == "mixed" else {query.fare_mode}
@@ -111,8 +155,11 @@ class ProviderPool:
                                                     cached["expires_at"], QUOTES.validate_python(cached["quotes"]),
                                                     True, cached.get("complete", caps.complete_snapshots)))
                     continue
+                if self._blocked(source):
+                    unavailable.append(source.adapter.name)
+                    continue
                 request_cost = source.adapter.request_budget(query) if hasattr(source.adapter, "request_budget") else 1
-                if monotonic() < source.retry_at:
+                if self._retry_waiting(source):
                     unavailable.append(source.adapter.name)
                     continue
                 if not self.permitted_cost(source, request_cost):
@@ -145,7 +192,28 @@ class ProviderPool:
                     source.last_failure = now.isoformat()
                     source.last_failure_code = exc.code
                     source.last_diagnostic = exc.diagnostic
-                    source.retry_at = monotonic() + min(300, 2 ** min(source.failures, 8))
+                    if exc.code in {"access_blocked", "authentication"}:
+                        self._persist_block(source, exc.code)
+                    delay = min(300, 2 ** min(source.failures, 8))
+                    retry_after = exc.diagnostic.get("retry_after")
+                    if exc.code == "rate_limited" and retry_after:
+                        try:
+                            delay = max(delay, int(retry_after))
+                        except (TypeError, ValueError):
+                            try:
+                                retry_date = parsedate_to_datetime(retry_after)
+                                if retry_date.tzinfo is None:
+                                    retry_date = retry_date.replace(tzinfo=UTC)
+                                delay = max(delay, int((retry_date - now).total_seconds()))
+                            except (TypeError, ValueError, OverflowError):
+                                pass
+                    source.retry_at = monotonic() + max(0, delay)
+                    if exc.code == "rate_limited" and self.cache.redis is not None:
+                        try:
+                            self.cache.redis.set(f"farewander:provider:retry_until:{source.adapter.name}",
+                                                 str(wall_time() + delay), ex=max(1, ceil(delay)))
+                        except RedisError:
+                            pass
                     unavailable.append(source.adapter.name)
                     continue
                 except Exception:
@@ -168,6 +236,11 @@ class ProviderPool:
                 source.last_diagnostic = None
                 source.failures = 0
                 source.retry_at = 0
+                if self.cache.redis is not None:
+                    try:
+                        self.cache.redis.delete(f"farewander:provider:retry_until:{source.adapter.name}")
+                    except RedisError:
+                        pass
                 self.cache.put(key, {"fetched_at": fetched, "expires_at": expires, "complete": complete,
                                      "quotes": QUOTES.dump_python(quotes, mode="json")})
                 observations.append(Observation(source.adapter.name, fetched, expires, quotes,
@@ -181,6 +254,7 @@ class ProviderPool:
                  "ttl_seconds": s.capabilities.ttl_seconds, "last_success": s.last_success,
                  "last_failure": s.last_failure, "last_failure_code": s.last_failure_code,
                  "last_diagnostic": s.last_diagnostic,
+                 "access_blocked": s.access_blocked,
                  "consecutive_failures": s.failures,
                  "backing_off": monotonic() < s.retry_at, "requests": s.requests,
                  "errors": s.errors, "cache_hits": s.cache_hits,
