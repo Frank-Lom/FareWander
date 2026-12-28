@@ -6,7 +6,13 @@ from farewander.models import AlertRule, Search, WishInput
 from farewander.notifications import enqueue, is_quiet
 from farewander.providers import FixtureProvider
 from farewander.storage import AlertEvent, User, Wish
-from farewander.worker import run_once
+from farewander.worker import blocking_redis_client, run_once
+
+
+def test_worker_blocking_redis_timeout_exceeds_blpop_wait():
+    client = blocking_redis_client("redis://localhost:6379/0")
+    assert client.connection_pool.connection_kwargs["socket_timeout"] == 35
+    assert blocking_redis_client(None) is None
 
 
 def test_cache_expiry_and_party_keys():
