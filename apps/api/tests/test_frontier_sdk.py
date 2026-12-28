@@ -85,32 +85,142 @@ def test_frontier_access_denial_is_classified_and_not_retried_by_adapter():
     assert classify_failure(ImportError("flights missing")).code == "sdk_initialization"
 
 
-def test_sdk_environment_403_is_masked_by_pinned_sdk(monkeypatch):
-    import requests
+def mocked_frontier_sdk(monkeypatch, transport):
     import sys
-    from types import SimpleNamespace
+    import types
+    import requests
 
-    class Response:
-        status_code = 403
-        text = "denied"
-
-    calls = []
-    monkeypatch.setattr(requests.Session, "get", lambda self, url, **kwargs: (calls.append(url) or Response()))
     class AuthError(Exception):
         pass
 
-    def mocked_get_provider(*args, **kwargs):
-        response = requests.Session().get("https://www2.flyfrontier.com/api/environment", timeout=10)
-        if response.status_code != 200:
-            raise AuthError("BFF_SUBSCRIPTION_KEY unavailable from /api/environment")
+    class FrontierProvider:
+        def __init__(self, **kwargs):
+            self.timeout = kwargs["timeout"]
+            try:
+                response = self._session().get("https://www2.flyfrontier.com/api/environment",
+                                               timeout=self.timeout)
+            except requests.RequestException as exc:
+                raise AuthError("Could not reach Frontier environment") from exc
+            self.subscription_key = None
+            if response.status_code == 200:
+                payload = response.json()
+                if isinstance(payload, dict):
+                    self.subscription_key = payload.get("BFF_SUBSCRIPTION_KEY")
+            if not self.subscription_key:
+                raise AuthError("BFF_SUBSCRIPTION_KEY unavailable from /api/environment")
 
-    monkeypatch.setitem(sys.modules, "flights", SimpleNamespace(get_provider=mocked_get_provider))
+        def _session(self):
+            return requests.Session()
+
+    module_names = (
+        "flights", "flights.providers", "flights.providers.frontier",
+        "flights.providers.frontier.client",
+    )
+    modules = {name: types.ModuleType(name) for name in module_names}
+    modules[module_names[0]].__path__ = []
+    modules[module_names[1]].__path__ = []
+    modules[module_names[2]].__path__ = []
+    modules[module_names[0]].providers = modules[module_names[1]]
+    modules[module_names[1]].frontier = modules[module_names[2]]
+    modules[module_names[2]].client = modules[module_names[3]]
+    modules[module_names[3]].FrontierProvider = FrontierProvider
+    modules[module_names[3]].USER_AGENT = "mock-sdk-agent"
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(requests.Session, "request", transport)
+
+
+def test_sdk_bootstrap_statuses_are_preserved_without_denial_retries(monkeypatch):
+    import json
+    import requests
+
+    cases = {401: "authentication", 403: "access_blocked", 404: "upstream_error",
+             406: "access_blocked", 429: "rate_limited", 503: "upstream_server_failure"}
+    for status, code in cases.items():
+        calls = []
+
+        def transport(self, method, url, **kwargs):
+            calls.append((method, url))
+            response = requests.Response()
+            response.status_code = status
+            response.headers["Retry-After"] = "17" if status == 429 else ""
+            response._content = b'{"private":"must not be exposed"}'
+            response.url = url
+            return response
+
+        mocked_frontier_sdk(monkeypatch, transport)
+        with pytest.raises(ProviderFailure) as caught:
+            FrontierFlightsAdapter().client()
+        assert caught.value.code == code
+        assert caught.value.diagnostic["stage"] == "environment_bootstrap"
+        assert caught.value.diagnostic["http_status"] == status
+        assert caught.value.diagnostic["retry_after"] == ("17" if status == 429 else "")
+        assert caught.value.diagnostic["response_bytes"] == len(b'{"private":"must not be exposed"}')
+        assert len(calls) == 1
+        assert "must not be exposed" not in str(caught.value.diagnostic)
+
+    calls = []
+    def valid_transport(self, method, url, **kwargs):
+        calls.append(url)
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps({"BFF_SUBSCRIPTION_KEY": "mock-only"}).encode()
+        response.url = url
+        return response
+    mocked_frontier_sdk(monkeypatch, valid_transport)
+    adapter = FrontierFlightsAdapter()
+    adapter.client()
+    assert adapter.last_diagnostic == {
+        "stage": "environment_bootstrap", "http_status": 200, "retry_after": None,
+        "content_type": None, "response_bytes": len(b'{"BFF_SUBSCRIPTION_KEY": "mock-only"}'),
+        "missing_fields": [], "failure_code": None,
+    }
+
+
+def test_sdk_bootstrap_formats_missing_fields_and_network_failures_are_safe(monkeypatch):
+    import requests
+
+    def response_transport(body):
+        def transport(self, method, url, **kwargs):
+            response = requests.Response()
+            response.status_code = 200
+            response._content = body
+            response.url = url
+            return response
+        return transport
+
+    mocked_frontier_sdk(monkeypatch, response_transport(b"not-json"))
     with pytest.raises(ProviderFailure) as caught:
         FrontierFlightsAdapter().client()
-    # The pinned SDK's _load_config discards non-200 status and raises AuthError
-    # for the missing key, so status recovery is impossible after process exit.
-    assert calls == ["https://www2.flyfrontier.com/api/environment"]
-    assert caught.value.code == "authentication"
+    assert caught.value.code == "parse_error"
+    assert caught.value.diagnostic["http_status"] == 200
+
+    mocked_frontier_sdk(monkeypatch, response_transport(b"[]"))
+    with pytest.raises(ProviderFailure) as caught:
+        FrontierFlightsAdapter().client()
+    assert caught.value.code == "response_schema_failure"
+    assert caught.value.diagnostic["missing_fields"] == ["root_object"]
+
+    mocked_frontier_sdk(monkeypatch, response_transport(b"{}"))
+    with pytest.raises(ProviderFailure) as caught:
+        FrontierFlightsAdapter().client()
+    assert caught.value.code == "configuration_missing"
+    assert caught.value.diagnostic["missing_fields"] == ["BFF_SUBSCRIPTION_KEY"]
+
+    errors = [
+        (requests.exceptions.ConnectionError("NameResolutionError: temporary failure in name resolution"), "dns_failure"),
+        (requests.exceptions.ConnectionError("connection refused"), "network_error"),
+        (requests.exceptions.Timeout("connect timed out"), "timeout"),
+        (requests.exceptions.SSLError("certificate verify failed"), "tls_failure"),
+    ]
+    for error, expected in errors:
+        def failing_transport(self, method, url, **kwargs):
+            raise error
+        mocked_frontier_sdk(monkeypatch, failing_transport)
+        with pytest.raises(ProviderFailure) as caught:
+            FrontierFlightsAdapter().client()
+        assert caught.value.code == expected
+        assert caught.value.diagnostic["stage"] == "environment_bootstrap"
 
 
 def test_frontier_search_is_bounded_and_marks_partial_scans():
