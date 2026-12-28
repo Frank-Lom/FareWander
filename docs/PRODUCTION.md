@@ -1,0 +1,335 @@
+# Production origin for farewander.net
+
+Cloudflare proxies the apex and www records to this VPS. Cloudflare redirects
+HTTP at the edge and connects to Nginx on TCP 443 with Full (strict). Nginx
+redirects www to the apex with 308 and preserves the path and query. The
+wildcard SAN covers future first-level hostnames. Nginx currently serves only
+the apex and www.
+
+```mermaid
+flowchart LR
+    Visitor -->|HTTPS| CF[Cloudflare]
+    CF -->|TLS 443 · Full strict| NG[Host Nginx]
+    NG -->|Private Docker bridge| Web[Next.js]
+    Web -->|Internal Docker network| API[FastAPI]
+    API --> DB[PostgreSQL volume]
+    API --> Cache[Redis]
+```
+
+Production uses project `farewander-production` and
+`compose.production.yaml` in addition to `compose.yaml`. All services have
+zero published Docker ports. Host Nginx connects to `172.30.247.2:3180` on
+`fw-prod-edge`. PostgreSQL, Redis, API, migration and worker use
+`fw-prod-private`. Check that `172.30.247.0/28` is free before deploying.
+If it conflicts, update the subnet and frontend IP in Compose, Nginx and
+`BRIDGE_ADDRESS` in the operations script together.
+
+## Certificate and external settings
+
+In Cloudflare SSL/TLS → Origin Server, create an Origin CA certificate with
+SANs `farewander.net` and `*.farewander.net`. Save the PEM certificate and
+private key separately. Transfer both over SSH to a root-only directory
+outside the checkout, for example `/root/farewander-origin-incoming/`.
+Set the directory to 0700 and the key to 0600 before running:
+
+```sh
+cd /srv/farewander
+sudo infra/production/ops.py certificate \
+  /root/farewander-origin-incoming/origin.pem \
+  /root/farewander-origin-incoming/origin.key
+```
+
+Nginx reads **`/etc/farewander/tls/current/origin.pem`** and
+**`/etc/farewander/tls/current/origin.key`**. The installer validates both SANs,
+validity and signature against Cloudflare Origin CA roots, and the key match.
+It installs a versioned pair with root-only permissions and switches the
+active directory atomically. If Nginx is running, it tests the configuration
+before reload and restores the previous pair on failure. Record the expiry
+and renew before it expires. Keep any retained previous keys root-only.
+
+In the Cloudflare dashboard:
+
+1. Set proxied DNS records for the apex and www pointing to this origin. Add
+   IPv6 origin records only when the origin IPv6 path has been verified.
+2. Enable **Always Use HTTPS** at the edge and set SSL/TLS to **Full (strict)**.
+   Verify any hostname rules also select Full (strict).
+3. Add a Cache Rule to bypass caching for hostnames `farewander.net` and
+   `www.farewander.net`. Place it so no matching cache override can win.
+   Nginx also emits `private, no-store` and `Cloudflare-CDN-Cache-Control:
+   no-store` across the site, including authenticated pages and all API
+   responses. Revisit static caching separately if needed.
+4. Enable WebSockets if disabled. For SSE, send periodic heartbeats within
+   the edge and origin idle timeouts and test streaming through Cloudflare.
+
+Cloudflare references: [Origin CA](https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/),
+[Full (strict)](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/),
+[Always Use HTTPS](https://developers.cloudflare.com/ssl/edge-certificates/additional-options/always-use-https/).
+
+## Host setup and activation
+
+Run the audit again immediately before activation and keep the active SSH
+session open. The VPS was audited with SSH on TCP 22, remote development
+listeners on loopback, no web/container services and an empty nftables
+ruleset. Existing firewall managers, routes or listeners require review
+before deployment. Preserve provider-side SSH access and established sessions.
+
+Install Nginx, nftables, OpenSSL, curl, Python 3, logrotate and a supported
+Docker Engine with Compose v2.24.4 or later. On fresh Debian, mask the stock
+`nginx.service` before installing the Nginx package so its default port 80
+site cannot start. FareWander uses its own `farewander-nginx.service`. Enable
+Docker at boot for container restart policies. Leave existing firewall
+services as configured and avoid a global nftables reload that flushes
+independent tables. Review the audit and Docker configuration before changing
+any host rules or enabling forwarding. The production setup requires Linux
+bridge networking and the normal Docker firewall backend.
+
+```sh
+cd /srv/farewander
+sudo infra/production/ops.py audit
+sudo infra/production/ops.py prepare
+sudo infra/production/ops.py deploy /srv/farewander
+```
+
+`prepare` stages configuration and creates `/etc/farewander/production.env`
+with independently generated secrets on first run. It leaves listeners and
+firewall unchanged. Directory permissions are 0700 and secrets are 0600,
+owned by root. Preserve that environment across redeploys and secret rotation.
+Docker administrators can inspect container environments. Never paste
+resolved Compose config or keys into logs, a chat, or Git.
+
+`deploy` requires the installed certificate, audits existing listeners and
+rules, validates zero published ports and HTTPS cookie/origin settings, then
+runs `nginx -t`. It builds images, installs the independent firewall service
+and range refresh timer, starts Compose with migrations and waits for health.
+It probes the private frontend before opening the Nginx listener and verifies
+origin HTTPS using the Origin CA roots. Nginx has automatic restart on
+failure, dedicated log rotation and a configuration test before every reload.
+The Compose service health checks, restart policies, bounded JSON logs and
+persistent PostgreSQL volume apply in production. Redis is disposable. The production override runs
+the fixture worker using the already-built API image. Deployment builds and
+starts services serially on the VPS. Check worker health by confirming that
+its container is running and it logs a successful `fixture_scan`; no external
+notifications are sent by this worker.
+Container health state is monitored separately from restart-on-process-exit.
+
+After activation, verify the Cloudflare edge from a separate network:
+
+```sh
+curl -fsS https://farewander.net/api/ready
+curl -sSI 'https://www.farewander.net/a?b=1'
+curl -sSI http://farewander.net/
+```
+
+Expect readiness JSON, a 308 to the exact apex URL, and an edge HTTPS
+redirect. Verify Full (strict) in the dashboard, check the API response
+contains `private, no-store`, and test that direct non-Cloudflare TCP 443
+times out for each configured origin IP. Confirm TCP 80 has no host listener
+and SSH remains reachable. Secure cookies apply to the apex.
+
+## Firewall and Cloudflare range updates
+
+The dedicated `inet farewander` table filters new traffic to host TCP 443
+for official Cloudflare IPv4 and IPv6 ranges. It blocks non-loopback TCP 80
+and UDP 80/443, preserves established/related connections, and leaves SSH
+and unrelated ports to existing policy. A forward hook priority of -10
+drops new cross-interface traffic to FareWander bridges before Docker's
+usual filter rules can accept it. Host Nginx can still reach the frontend.
+Keep zero published ports in the production override to avoid either Docker
+DNAT or a userland proxy creating a new ingress path.
+
+Nginx restores visitor IP from `CF-Connecting-IP` only for the same official
+ranges. It replaces forwarded client IP headers, omits queries from access
+logs, limits requests and connections per restored IP, and sets body and idle
+timeouts. HTTP/1.1 upgrade and unbuffered proxy responses support WebSocket
+and SSE. Compression is limited to static content types. The API's existing
+process-level rate limit remains a shared conservative cap behind the proxy.
+
+`farewander-ranges.timer` runs daily with jitter. The updater downloads the
+official API and separate published lists over HTTPS and requires agreement
+for both families. It rejects malformed, duplicate, overlapping, unusually
+broad or unexpectedly sized lists. It checks the rendered nftables batch and
+replaces only the owned table in one transaction. Nginx validation precedes
+reload and failure restores the previous trust and firewall rules. Fetch or
+validation failure before apply leaves current rules active. Use
+`journalctl -u farewander-ranges.service` to investigate failures. Start the
+refresh manually with `systemctl start farewander-ranges.service`.
+
+References: [Cloudflare IP ranges](https://www.cloudflare.com/ips/),
+[Docker port publishing](https://docs.docker.com/engine/network/port-publishing/),
+[Nginx real IP module](https://nginx.org/en/docs/http/ngx_http_realip_module.html).
+
+## Authenticated Origin Pulls
+
+AOP is staged through `/etc/farewander/aop.conf`. Configure zone or
+hostname AOP on Cloudflare for both names first. Install the dedicated
+client CA or trust material at `/etc/farewander/tls/aop-client-ca.pem`.
+Use a CA restricted to this zone, or pin the intended client certificate
+per Cloudflare guidance. The shared global AOP certificate authenticates
+the Cloudflare network and is shared across zones. Copy the supplied
+`aop.example.conf` to `aop.conf` after saving the prior configuration.
+Run `nginx -t -c /etc/farewander/nginx.conf` before
+`systemctl reload farewander-nginx.service`. Verify through Cloudflare and
+confirm a direct TLS client without a client certificate is rejected.
+Restore the previous include and validate/reload if the edge check fails.
+[Cloudflare AOP documentation](https://developers.cloudflare.com/ssl/origin-configuration/authenticated-origin-pull/).
+
+## Rollback and backups
+
+Use Git commits/tags for code rollback and retain at most a bounded last-known-good
+release/image when needed. **Do not make pre-release repository archives or full
+database backups for every change.** Before real user data exists, disposable
+fixture/test volumes do not require historical backups. Once real user data is
+collected, maintain tested encrypted off-host backups of persistent data with a
+modest retention policy; take an additional verified snapshot only before
+irreversible/destructive data migrations. See [RESOURCE_POLICY.md](RESOURCE_POLICY.md).
+Roll back a compatible application schema with
+`sudo infra/production/ops.py rollback /path/to/previous/release`. This
+runs the deployment checks using the same project and external secrets.
+Restore database data separately if the previous schema is incompatible.
+Roll back any changed origin configuration by restoring the saved files
+under `/etc/farewander`, testing Nginx, then reloading. Previous certificate
+pairs can be reinstalled with the certificate command. For a fail-closed
+shutdown, run `sudo infra/production/ops.py stop-origin /srv/farewander`.
+The firewall and persistent volumes stay in place.
+
+For the backup commands in [Deployment](DEPLOYMENT.md), use this Compose
+prefix from the release directory and keep backups outside Git:
+
+```sh
+sudo docker compose --project-name farewander-production \
+  --env-file /etc/farewander/production.env \
+  -f compose.yaml -f compose.production.yaml
+```
+
+Production still uses fixtures. A live fare provider requires a separate data
+authorization and validation process.
+
+## Administration and external integrations
+
+The owner-only operations console is at `https://farewander.net/admin` and
+requires the root-managed `ADMIN_TOKEN` from the external production
+environment. The token stays in browser memory. The standard production
+Compose files grant no Docker socket, host access or external network to the
+application containers; database, Redis and worker services remain private.
+The dashboard supports user roles/status, disabled provider configuration,
+scan settings and history, worker health, notification switches/history,
+storage, runtime flags and audit review. Provider activation stays blocked
+until a separately approved runtime adapter is implemented.
+
+Email, browser push and Discord integrations remain disabled unless explicitly
+approved. Their protected files belong under
+`/etc/farewander/integration-secrets` with directory mode `0750` and
+root:10001 ownership, and file mode `0440` with the same ownership. The
+directory is mounted read-only only when the operator chooses
+`compose.integrations.yaml`; that overlay gives outbound networking to the
+worker only. Store SMTP host/from/username, Web Push public key/subject and
+`FAREWANDER_SECRET_DIR` in `/etc/farewander/production.env`. Put the shared
+encryption key, SMTP password and Web Push private key in protected files in
+the directory. Keep all values outside Git. Validate before applying:
+
+```sh
+docker compose --project-name farewander-production \
+  --env-file /etc/farewander/production.env \
+  -f compose.yaml -f compose.production.yaml -f compose.integrations.yaml config --quiet
+```
+
+This overlay is not part of the normal deployment command. Do not enable it or
+switch on a channel without owner approval. After approval, enable only the
+needed channel from `/admin`; users must still opt in individually. Discord
+test messages are real outbound messages marked as demo content. Delivery
+queues use cooldown, quiet-hour and duplicate suppression and do not retry an
+ambiguous send. The standard service footprint and TLS, DNS, firewall and
+Nginx settings remain unchanged by the dashboard or this optional overlay.
+
+The application now requires additive database migration `0003`. Deployment
+must wait for CI to validate that migration and the web build. Refer to
+[`DEVELOPMENT.md`](DEVELOPMENT.md) and
+[`PROVIDER_ONBOARDING.md`](PROVIDER_ONBOARDING.md) for protected setup and
+provider approval boundaries.
+
+## Production verification and resource baseline
+
+Recorded on 2026-12-27 at 04:31 UTC on the active fixture deployment. These
+are light-traffic snapshots. The probes did not rebuild or restart services.
+
+| Check | Verified result |
+|---|---|
+| Apex DNS and HTTPS readiness | Cloudflare A and AAAA answers. `curl -4` and `curl -6` both returned HTTP 200 with `{"status":"ready","mode":"demo"}`. |
+| Apex HTTP redirect | Cloudflare returned 301 to the HTTPS apex and preserved the path and encoded query. |
+| Public www DNS (initial check) | Both assigned Cloudflare authoritative servers, `hunts.ns.cloudflare.com` and `wanda.ns.cloudflare.com`, returned authoritative NXDOMAIN for www A, AAAA and CNAME. Cloudflare and Google recursive lookups also returned NXDOMAIN. |
+| www redirects with an explicit Cloudflare edge IP | On both address families, HTTP www returned 301 to HTTPS www, then HTTPS www returned 301 to the HTTPS apex. The full chain ended at readiness HTTP 200 with the path and encoded query intact. These probes overrode DNS locally and do not imply that public www resolves. |
+| www redirect directly at Nginx | Local TLS verified against Cloudflare Origin CA. Nginx returned 308 to the HTTPS apex with the original path and query. Cloudflare currently issues its own redirect at the edge. |
+| Origin ingress | No TCP or UDP 80 listener. Nginx listens on TCP 443 for IPv4 and IPv6. The active firewall allows Cloudflare source ranges only for new non-loopback TCP 443 traffic. Direct tests from a temporary network namespace confirmed that non-Cloudflare IPv4 and IPv6 sources could reach SSH and were blocked on ports 80 and 443. No production container publishes host ports. |
+| Production health | Nginx, Docker and the firewall are active. Web, API, PostgreSQL and Redis reported healthy. Migration exited successfully. The worker was running with a successful fixture scan and zero external sends. The Cloudflare range timer was active. |
+
+**DNS issue closed.** The owner confirmed that both assigned Cloudflare
+authoritative nameservers now resolve the proxied www record. Public HTTP
+redirects to HTTPS, HTTPS www redirects to the apex with the path and query
+preserved, and the final response is HTTP 200. The initial probes above
+document the earlier state. Full (strict) remains a dashboard setting.
+
+| Host metric | Baseline |
+|---|---:|
+| CPU | 2 vCPUs, load averages 0.13 / 0.22 / 0.12 (1 / 5 / 15 min) |
+| CPU sampling | 63–92% idle across three one-second samples during checks |
+| RAM | 1,973 MiB total, 1,480 MiB used, 493 MiB available |
+| Swap | 0 MiB |
+| Root disk | 24.56 GiB total, 7.43 GiB used, 15.87 GiB available, 32% used |
+
+| Container | CPU | Memory / limit |
+|---|---:|---:|
+| Web | 0.01% | 44.40 / 256 MiB |
+| API | 0.22% | 80.68 / 256 MiB |
+| PostgreSQL | 0.00% | 45.02 / 192 MiB |
+| Redis | 0.48% | 10.58 / 80 MiB |
+| Worker | 0.01% | 51.23 / 256 MiB |
+
+Commands used for this baseline include `uptime`, `vmstat 1 4`, `free -m`,
+`df -B1 /`, production `docker compose ps -a`, and `docker stats --no-stream`.
+Container figures total roughly 232 MiB in Docker's memory accounting.
+
+Round 3 keeps all fare feeds in demo mode. Discord remains disabled unless
+the operator explicitly installs its key and enables the separate worker
+egress override. See [development and notification setup](DEVELOPMENT.md).
+
+## Round 4 application release
+
+Verified 2026-12-27 21:48 UTC on commit
+`956e64056deda09e50767bab2f2d391948bf3cbb`. GitHub Actions run
+[52176077850](https://github.com/Frank-Lom/FareWander/actions/runs/52176077850)
+passed API, PostgreSQL/Redis, web, Playwright, dependency-audit and Compose
+jobs. Migration `0003` is applied. `/api/ready` returned HTTP 200 locally
+through the installed Origin CA and through Cloudflare on both IPv4 and IPv6;
+the apex and `/admin` returned HTTP 200. The search API returned fixture
+provenance, `demo: true`, `bookable: false`, and its conspicuous synthetic-data
+notice. HTTP www redirects to HTTPS, and HTTPS www redirects to the apex with
+path and query intact. API responses send `private, no-store`.
+
+PostgreSQL, Redis, web and API are healthy. The worker heartbeat is healthy,
+the scan queue is empty, and the migration container exited successfully.
+Discord, email and browser push are not configured or enabled. Docker has zero
+published ports; host TCP 80 has no listener and Nginx listens on TCP 443 for
+IPv4 and IPv6. The Nginx, TLS and Cloudflare real-IP/firewall configuration
+files had identical hashes before and after this app-only rollout; Nginx and
+the firewall remained active. No DNS, certificate, firewall or ingress
+configuration was changed.
+
+| Measurement | Before rollout | After rollout |
+|---|---:|---:|
+| CPU | 2 vCPU; load 0.28 / 0.32 / 0.24 | 2 vCPU; load 0.39 / 0.38 / 0.36 |
+| RAM | 1,973 MiB total; 662 MiB available | 1,973 MiB total; 639 MiB available |
+| Swap | 0 MiB | 0 MiB |
+| Root disk available | 16,719,839,232 bytes (15.57 GiB) | 16,279,957,504 bytes (15.16 GiB) |
+| FareWander container memory | About 232 MiB | About 232 MiB |
+
+The after container snapshot was taken during light request activity. Container
+memory after deploy was web 39 MiB, API 78 MiB, worker 62 MiB, Redis 10 MiB and
+PostgreSQL 43 MiB. Three unreferenced older FareWander images and five local
+pytest/Python cache directories were removed. The previous API and web images
+remain for bounded rollback; the old migration image was stale and failed to
+recognize revision `0002`, so it was discarded after the new migration image
+succeeded. Docker reports 1.134 GiB of images and 1.17 GiB of shared BuildKit
+cache, recently reused for this deployment. The cache was retained because
+disk has more than 15 GiB free and removing it would force repeated dependency
+builds. Net root-disk use rose about 419 MiB for the release images and build
+cache. No production data or secret files were removed.

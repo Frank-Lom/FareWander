@@ -1,0 +1,27 @@
+# Explicit operator opt-in for encrypted provider settings and outbound
+# notification delivery. The directory is mounted read-only to uid/gid 10001;
+# only the worker receives an external network. No ports are published.
+services:
+  api:
+    environment:
+      PROVIDER_ENCRYPTION_KEY_FILE: /run/farewander-secrets/data.key
+      NOTIFICATION_ENCRYPTION_KEY_FILE: /run/farewander-secrets/data.key
+      DISCORD_ENCRYPTION_KEY_FILE: /run/farewander-secrets/data.key
+      SMTP_PASSWORD_FILE: /run/farewander-secrets/smtp-password
+      WEBPUSH_PRIVATE_KEY_FILE: /run/farewander-secrets/webpush-private.pem
+      NOTIFICATION_EGRESS_ENABLED: 'true'
+    volumes:
+      - "${FAREWANDER_SECRET_DIR:?Set FAREWANDER_SECRET_DIR}:/run/farewander-secrets:ro"
+  worker:
+    environment:
+      PROVIDER_ENCRYPTION_KEY_FILE: /run/farewander-secrets/data.key
+      NOTIFICATION_ENCRYPTION_KEY_FILE: /run/farewander-secrets/data.key
+      DISCORD_ENCRYPTION_KEY_FILE: /run/farewander-secrets/data.key
+      SMTP_PASSWORD_FILE: /run/farewander-secrets/smtp-password
+      WEBPUSH_PRIVATE_KEY_FILE: /run/farewander-secrets/webpush-private.pem
+      NOTIFICATION_EGRESS_ENABLED: 'true'
+    volumes:
+      - "${FAREWANDER_SECRET_DIR:?Set FAREWANDER_SECRET_DIR}:/run/farewander-secrets:ro"
+    networks: [private, notifications_egress]
+networks:
+  notifications_egress: {}

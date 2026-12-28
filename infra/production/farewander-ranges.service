@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh verified Cloudflare address ranges
+Requires=farewander-firewall.service
+After=network-online.target farewander-firewall.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/farewander/ops.py ranges

@@ -1,0 +1,97 @@
+name: FareWander checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_USER: farewander
+          POSTGRES_PASSWORD: ci-only-disposable
+          POSTGRES_DB: farewander
+        ports: ['127.0.0.1:5432:5432']
+        options: --health-cmd "pg_isready -U farewander" --health-interval=5s --health-timeout=3s --health-retries=20
+      redis:
+        image: redis:7-bookworm
+        ports: ['127.0.0.1:6379:6379']
+        options: --health-cmd "redis-cli ping" --health-interval=5s --health-timeout=3s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.13'}
+      - run: pip install -r apps/api/requirements-dev.lock && pip install --no-deps -e apps/api
+      - run: ruff check apps/api
+      - run: pytest -q
+        working-directory: apps/api
+        env:
+          TEST_DATABASE_URL: postgresql+psycopg://farewander:ci-only-disposable@127.0.0.1:5432/farewander
+          TEST_REDIS_URL: redis://127.0.0.1:6379/1
+      - name: Test backup and restore in disposable databases
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$PG_CONTAINER" pg_dump -U farewander -d farewander -Fc > /tmp/farewander.dump
+          docker exec "$PG_CONTAINER" createdb -U farewander farewander_restore_test
+          docker exec -i "$PG_CONTAINER" pg_restore -U farewander -d farewander_restore_test --no-owner < /tmp/farewander.dump
+          test "$(docker exec "$PG_CONTAINER" psql -U farewander -d farewander_restore_test -Atc 'select version_num from alembic_version')" = 0004
+      - run: pip-audit -r apps/api/requirements.lock --progress-spinner off
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '22', cache: npm, cache-dependency-path: apps/web/package-lock.json}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.13'}
+      - run: pip install -r apps/api/requirements.lock && pip install --no-deps -e apps/api
+      - run: alembic upgrade head
+        working-directory: apps/api
+      - name: Start private fixture API
+        run: |
+          cd apps/api
+          uvicorn farewander.main:app --host 127.0.0.1 --port 8180 --no-access-log --no-proxy-headers > /tmp/api.log 2>&1 &
+      - run: npm ci --ignore-scripts
+        working-directory: apps/web
+      - run: npm run build && npm run typecheck && npm audit --audit-level=high
+        working-directory: apps/web
+        env: {NEXT_TELEMETRY_DISABLED: '1'}
+      - run: npx playwright install --with-deps chromium
+        working-directory: apps/web
+      - run: npm test
+        working-directory: apps/web
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with: {name: browser-traces, path: apps/web/test-results, retention-days: 7}
+  compose:
+    runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: ci-only-disposable
+      POSTGRES_ADMIN_PASSWORD: ci-only-bootstrap-disposable
+      ADMIN_TOKEN: ci-only-disposable-admin-token-32-characters
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.13'}
+      - run: pip install httpx
+      - name: Check production ports and frontend network
+        run: |
+          docker compose -f compose.yaml -f compose.production.yaml config --format json | python -c '
+          import json, sys
+          config = json.load(sys.stdin)
+          assert all(not s.get("ports") and not s.get("network_mode") for s in config["services"].values())
+          assert config["services"]["web"]["networks"]["edge"]["ipv4_address"] == "172.30.247.2"
+          assert config["networks"]["private"]["internal"]
+          worker = config["services"]["worker"]
+          assert worker["image"] == "farewander-production-api"
+          assert not worker.get("profiles") and not worker.get("build")
+          '
+      - run: docker compose config --quiet && docker compose build && docker compose up -d --wait
+      - run: python scripts/compose-smoke.py && python scripts/check-deployment.py
+      - run: docker compose --profile worker run --rm worker python -m farewander.worker --once
+      - run: docker compose logs --tail=50
+        if: failure()
+      - run: docker compose down
+        if: always()

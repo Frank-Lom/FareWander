@@ -1,0 +1,118 @@
+'use client';
+
+import Link from 'next/link';
+import { useCallback, useEffect, useState } from 'react';
+
+type Dashboard = {
+  version: string; deployment: string; uptime_seconds: number;
+  resources: Record<string, number | null>;
+  metrics: { searches: number; errors: number; cache_hits: number; cache_mode: string; provider_health: ProviderHealth[] };
+  users: { id: string; username: string; role: string; active: boolean }[];
+  providers: { id: string; name: string; kind: string; capabilities: string[]; limits: Record<string, number>;
+    options: Record<string, unknown>; credential_configured: boolean; enabled: boolean; runtime_available: boolean; updated_at: string }[];
+  provider_candidates: { kind: string; capabilities: string[] }[];
+  schedule: { interval_seconds: number; max_wishes_per_run: number; history_days: number; audit_days: number };
+  scan_runs: { id: string; origin: string; status: string; requested_at: string; scanned: number; queued: number; sent: number; error_type: string | null }[];
+  worker: { status: string; heartbeat_at: string; last_success_at: string | null } | null;
+  notifications: { channels: Record<string, boolean>; ready: Record<string, boolean> };
+  notification_history: { id: string; channel: string; status: string; created_at: string; failure_code: string | null }[];
+  counts: Record<string, number | null>;
+  flags: { maintenance?: boolean; calendar_enabled?: boolean };
+  audit: { id: string; action: string; target: string; created_at: string; detail: Record<string, unknown> }[];
+};
+type ProviderHealth = { source: string; demo: boolean; requests_per_minute: number; requests: number;
+  errors: number; cache_hits: number; latency_ms_avg: number; last_success: string | null; backing_off: boolean };
+
+const candidates: Record<string, string[]> = {
+  frontier_gowild: ['pass'], frontier_paid: ['paid'], duffel_travelport: ['paid'],
+  oag_schedules: ['schedule'], flightaware_status: ['schedule', 'status'],
+};
+
+export default function AdminConsole() {
+  const [token, setToken] = useState('');
+  const [dashboard, setDashboard] = useState<Dashboard | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [provider, setProvider] = useState({ name: '', kind: 'duffel_travelport', rpm: 10, ttl: 900, credential: '', authorization: '', options: '{}' });
+  const [scanInterval, setScanInterval] = useState(1800);
+  const [maxWishes, setMaxWishes] = useState(30);
+  const [historyDays, setHistoryDays] = useState(30);
+  const [auditDays, setAuditDays] = useState(90);
+
+  const request = useCallback(async (path: string, init: RequestInit = {}) => {
+    const response = await fetch(`/api${path}`, {
+      ...init, cache: 'no-store', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...init.headers },
+    });
+    const body = response.status === 204 ? null : await response.json().catch(() => null);
+    if (!response.ok) throw new Error(body?.detail || `Request failed (${response.status})`);
+    return body;
+  }, [token]);
+
+  const refresh = useCallback(async () => {
+    setBusy(true);
+    try { const next = await request('/admin/dashboard') as Dashboard; setDashboard(next); setScanInterval(next.schedule.interval_seconds); setMaxWishes(next.schedule.max_wishes_per_run); setHistoryDays(next.schedule.history_days); setAuditDays(next.schedule.audit_days); setError(''); }
+    catch (reason) { setDashboard(null); setError((reason as Error).message); }
+    finally { setBusy(false); }
+  }, [request]);
+
+  useEffect(() => { if (token) void refresh(); }, [token, refresh]);
+
+  async function action(path: string, init: RequestInit, message: string) {
+    setBusy(true); setError(''); setNotice('');
+    try { await request(path, init); setNotice(message); await refresh(); }
+    catch (reason) { setError((reason as Error).message); }
+    finally { setBusy(false); }
+  }
+
+  async function saveProvider(event: React.FormEvent) {
+    event.preventDefault();
+    try {
+      const options = JSON.parse(provider.options);
+      await action('/admin/providers', { method: 'POST', body: JSON.stringify({
+        name: provider.name, kind: provider.kind, capabilities: candidates[provider.kind],
+        requests_per_minute: Number(provider.rpm), ttl_seconds: Number(provider.ttl),
+        credential: provider.credential || null, authorization_reference: provider.authorization || null,
+        options, enabled: false,
+      }) }, 'Provider configuration stored encrypted and kept disabled.');
+    } catch (reason) { setError(reason instanceof SyntaxError ? 'Provider options must be valid JSON.' : (reason as Error).message); }
+    setProvider(p => ({ ...p, credential: '' }));
+  }
+
+  return <>
+    <div className="demo-bar"><span className="status-dot" /> OWNER CONSOLE · PROVIDERS AND EXTERNAL DELIVERY STAY OFF UNTIL AUTHORIZED</div>
+    <header className="site-header"><Link className="brand" href="/">↗ fare<span>wander</span>.</Link><nav aria-label="Main navigation"><Link href="/discover">Discover</Link><Link href="/wishes">Dream trips</Link><Link href="/diagnostics">Diagnostics</Link></nav><button className="account-button" onClick={() => { setDashboard(null); setToken(''); }}>Lock console</button></header>
+    <main className="admin-console">
+      <section className="admin-intro"><span className="eyebrow">PRIVATE OPERATIONS</span><h1>Make the details<br /><em>work for you.</em></h1><p className="intro">Provider setup is stored without returning credentials. A saved provider remains off until an authorized runtime adapter exists.</p></section>
+      {!dashboard ? <form className="admin-login" onSubmit={event => { event.preventDefault(); setError(''); }}>
+        <label>Owner administrator token<input type="password" autoComplete="current-password" value={token} onChange={event => setToken(event.target.value)} /></label>
+        <button type="button" disabled={!token || busy} onClick={() => { void refresh(); }}>{busy ? 'Checking…' : 'Open private console'}</button>
+        {error && <p className="admin-error" role="alert">{error}</p>}
+      </form> : <>
+        <div className="admin-topline"><p>Version {dashboard.version} · deployment <code>{dashboard.deployment.slice(0, 12)}</code> · up {Math.round(dashboard.uptime_seconds / 60)} min</p><button className="outline-button" disabled={busy} onClick={() => { void refresh(); }}>Refresh</button></div>
+        {error && <p className="admin-error" role="alert">{error}</p>}{notice && <p className="admin-notice" role="status">{notice}</p>}
+        <section className="admin-stats" aria-label="Application metrics">
+          <article><span>Accounts</span><strong>{dashboard.counts.users ?? '—'}</strong><small>{dashboard.counts.active_users ?? '—'} active</small></article>
+          <article><span>Searches</span><strong>{dashboard.metrics.searches}</strong><small>{dashboard.metrics.cache_hits} cache hits · {dashboard.metrics.cache_mode}</small></article>
+          <article><span>Errors</span><strong>{dashboard.metrics.errors}</strong><small>API process since restart</small></article>
+          <article><span>Storage</span><strong>{dashboard.counts.database_bytes == null ? '—' : `${(dashboard.counts.database_bytes / 1048576).toFixed(1)} MB`}</strong><small>{dashboard.counts.observations} fare observations</small></article>
+        </section>
+
+        <section className="admin-section"><div className="section-title"><div><span className="eyebrow">SUPPLY</span><h2>Providers</h2></div><span className="admin-badge">LIVE SEARCH OFF</span></div>
+          <p>Fixture is the only running adapter. Schedule feeds describe planned service and never confirm seats or fares.</p>
+          <div className="admin-table-wrap"><table><thead><tr><th>Source</th><th>Scope</th><th>Request rate</th><th>Calls / errors</th><th>Cached</th><th>Latency</th><th>Last success</th><th>State</th></tr></thead><tbody>{dashboard.metrics.provider_health.map(source => <tr key={source.source}><th>{source.source}{source.demo && <small>DEMO</small>}</th><td> {source.demo ? 'Synthetic fares' : 'Unverified'}</td><td>{source.requests_per_minute || 'Local'}/min</td><td>{source.requests} / {source.errors}</td><td>{source.cache_hits}</td><td>{source.latency_ms_avg} ms avg</td><td>{source.last_success ? new Date(source.last_success).toLocaleString() : '—'}</td><td>{source.backing_off ? 'Backoff' : 'Ready'}</td></tr>)}</tbody></table></div>
+          {dashboard.providers.map(item => <div className="provider-saved" key={item.id}><b>{item.name}</b><span>{item.kind} · {item.capabilities.join(', ')}</span><span>{item.limits.requests_per_minute}/min · TTL {item.limits.ttl_seconds}s · {JSON.stringify(item.options)}</span><span>Credential {item.credential_configured ? 'encrypted and set' : 'not set'}</span><span>Disabled · adapter unavailable</span><button className="text-button" disabled={busy} onClick={() => { void action(`/admin/providers/${item.id}`, { method: 'DELETE' }, 'Provider configuration removed.'); }}>Remove</button></div>)}
+          <form className="provider-form" onSubmit={event => { void saveProvider(event); }}><h3>Add provider configuration</h3><div className="admin-form-grid"><label>Name<input required minLength={2} maxLength={80} value={provider.name} onChange={e => setProvider({ ...provider, name: e.target.value })} /></label><label>Provider type<select value={provider.kind} onChange={e => setProvider({ ...provider, kind: e.target.value })}>{dashboard.provider_candidates.map(p => <option key={p.kind} value={p.kind}>{p.kind} · {p.capabilities.join(', ')}</option>)}</select></label><label>Requests per minute<input type="number" min="1" max="1000" value={provider.rpm} onChange={e => setProvider({ ...provider, rpm: +e.target.value })} /></label><label>Cache TTL, seconds<input type="number" min="30" max="86400" value={provider.ttl} onChange={e => setProvider({ ...provider, ttl: +e.target.value })} /></label><label>Credential (never displayed)<input type="password" autoComplete="new-password" value={provider.credential} onChange={e => setProvider({ ...provider, credential: e.target.value })} /></label><label>Written authorization reference<input maxLength={120} value={provider.authorization} onChange={e => setProvider({ ...provider, authorization: e.target.value })} /></label><label>Non-secret provider options · JSON<textarea rows={2} value={provider.options} onChange={e => setProvider({ ...provider, options: e.target.value })} /></label></div><button disabled={busy || !provider.name}>Save disabled configuration</button></form>
+        </section>
+
+        <div className="admin-columns"><section className="admin-section"><span className="eyebrow">PEOPLE</span><h2>Accounts and roles</h2><div className="admin-table-wrap"><table><thead><tr><th>Username</th><th>Role</th><th>Status</th><th>Change</th></tr></thead><tbody>{dashboard.users.map(user => <tr key={user.id}><th>{user.username}</th><td><select aria-label={`Role for ${user.username}`} value={user.role} onChange={e => { void action(`/admin/users/${user.id}`, { method: 'PATCH', body: JSON.stringify({ role: e.target.value }) }, 'Account role updated.'); }}><option value="user">User</option><option value="admin">Admin</option></select></td><td>{user.active ? 'Active' : 'Disabled'}</td><td><button className="text-button" disabled={busy} onClick={() => { void action(`/admin/users/${user.id}`, { method: 'PATCH', body: JSON.stringify({ active: !user.active }) }, user.active ? 'Account disabled.' : 'Account reactivated.'); }}>{user.active ? 'Disable account' : 'Reactivate'}</button></td></tr>)}</tbody></table></div></section>
+        <section className="admin-section"><span className="eyebrow">SCANS</span><h2>Worker and schedule</h2><p>Worker: <b>{dashboard.worker?.status || 'No heartbeat yet'}</b> · last seen {dashboard.worker ? new Date(dashboard.worker.heartbeat_at).toLocaleString() : '—'}</p><p>Open work · scans {dashboard.counts.scan_queued ?? 0} queued / {dashboard.counts.scan_running ?? 0} running · email/push {dashboard.counts.delivery_pending ?? 0} · Discord {dashboard.counts.discord_pending ?? 0} · delivery failures {dashboard.counts.delivery_failed ?? 0}</p><form className="schedule-form" onSubmit={event => { event.preventDefault(); void action('/admin/schedule', { method: 'PUT', body: JSON.stringify({ interval_seconds: scanInterval, max_wishes_per_run: maxWishes, history_days: historyDays, audit_days: auditDays }) }, 'Scan schedule updated.'); }}><label>Scan interval (seconds)<input type="number" min="300" max="86400" value={scanInterval} onChange={e => setScanInterval(+e.target.value)} /></label><label>Wishes per scan<input type="number" min="1" max="30" value={maxWishes} onChange={e => setMaxWishes(+e.target.value)} /></label><label>Fare history (days)<input type="number" min="1" max="90" value={historyDays} onChange={e => setHistoryDays(+e.target.value)} /></label><label>Admin audit (days)<input type="number" min="1" max="365" value={auditDays} onChange={e => setAuditDays(+e.target.value)} /></label><button className="outline-button" disabled={busy}>Save schedule</button><button disabled={busy} type="button" onClick={() => { void action('/admin/scans', { method: 'POST' }, 'Scan queued for the private worker.'); }}>Run scan now</button></form><div className="admin-table-wrap"><table><thead><tr><th>Origin</th><th>Status</th><th>Requested</th><th>Wishes</th><th>Alerts</th><th>Sends</th></tr></thead><tbody>{dashboard.scan_runs.map(run => <tr key={run.id}><td>{run.origin}</td><td>{run.status}{run.error_type && ` · ${run.error_type}`}</td><td>{new Date(run.requested_at).toLocaleString()}</td><td>{run.scanned}</td><td>{run.queued}</td><td>{run.sent}</td></tr>)}</tbody></table></div></section></div>
+
+        <div className="admin-columns"><section className="admin-section"><span className="eyebrow">NOTIFICATIONS</span><h2>Delivery switches</h2><p>Per-user opt-in stays separate. A channel cannot be enabled until protected config and the explicit egress overlay are present.</p>{(['discord', 'email', 'browser_push'] as const).map(channel => <label className="admin-toggle" key={channel}><input type="checkbox" checked={dashboard.notifications.channels[channel] || false} disabled={!dashboard.notifications.ready[channel] || busy} onChange={e => { void action('/admin/notifications', { method: 'PUT', body: JSON.stringify({ ...dashboard.notifications.channels, [channel]: e.target.checked }) }, `${channel} setting saved.`); }} />{channel.replace('_', ' ')} · {dashboard.notifications.ready[channel] ? 'protected config ready' : 'not configured'}{dashboard.notifications.channels[channel] ? ' · enabled' : ' · disabled'}</label>)}<div className="admin-table-wrap"><table><thead><tr><th>Channel</th><th>Status</th><th>Time</th><th>Failure code</th></tr></thead><tbody>{dashboard.notification_history.map(item => <tr key={item.id}><td>{item.channel}</td><td>{item.status}</td><td>{new Date(item.created_at).toLocaleString()}</td><td>{item.failure_code || '—'}</td></tr>)}</tbody></table></div></section>
+        <section className="admin-section"><span className="eyebrow">GUARDRAILS</span><h2>Features and maintenance</h2><label className="admin-toggle"><input type="checkbox" checked={dashboard.flags.maintenance || false} disabled={busy} onChange={e => { void action('/admin/flags', { method: 'PUT', body: JSON.stringify({ ...dashboard.flags, maintenance: e.target.checked }) }, e.target.checked ? 'Maintenance mode enabled.' : 'Maintenance mode disabled.'); }} />Maintenance mode</label><label className="admin-toggle"><input type="checkbox" checked={dashboard.flags.calendar_enabled !== false} disabled={busy} onChange={e => { void action('/admin/flags', { method: 'PUT', body: JSON.stringify({ ...dashboard.flags, calendar_enabled: e.target.checked }) }, e.target.checked ? 'Search calendar enabled.' : 'Search calendar hidden.'); }} />Interactive search calendar</label><p>Admin and readiness endpoints stay available. Public API requests receive 503 while maintenance is enabled.</p><div className="resource-lines">{Object.entries(dashboard.resources).map(([key, value]) => <p key={key}><span>{key.replaceAll('_', ' ')}</span><b>{value == null ? 'Not available' : key.endsWith('_bytes') ? `${(value / 1048576).toFixed(1)} MB` : value}</b></p>)}</div><p>Database: {dashboard.counts.database_bytes == null ? 'size unavailable' : `${(dashboard.counts.database_bytes / 1048576).toFixed(1)} MB`} · {dashboard.counts.changes} fare changes retained · {dashboard.schedule.history_days} days</p></section></div>
+        <section className="admin-section"><span className="eyebrow">ACCOUNTABILITY</span><h2>Administrative activity</h2><div className="admin-table-wrap"><table><thead><tr><th>Action</th><th>Target</th><th>Details</th><th>Time</th></tr></thead><tbody>{dashboard.audit.map(item => <tr key={item.id}><th>{item.action}</th><td>{item.target}</td><td>{JSON.stringify(item.detail)}</td><td>{new Date(item.created_at).toLocaleString()}</td></tr>)}</tbody></table></div></section>
+      </>}
+    </main>
+    <footer><Link className="brand" href="/">fare<span>wander</span>.</Link><p>Private console. No airline data is exposed here.</p></footer>
+  </>;
+}

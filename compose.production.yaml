@@ -1,0 +1,22 @@
+name: farewander-production
+services:
+  web:
+    ports: !reset []
+    networks:
+      private: {}
+      edge:
+        ipv4_address: 172.30.247.2
+  worker:
+    image: farewander-production-api
+    build: !reset null
+    profiles: !reset []
+networks:
+  private:
+    driver_opts:
+      com.docker.network.bridge.name: fw-prod-private
+  edge:
+    driver_opts:
+      com.docker.network.bridge.name: fw-prod-edge
+    ipam:
+      config:
+        - subnet: 172.30.247.0/28

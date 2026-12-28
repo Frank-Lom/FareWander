@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Cloudflare range refresh
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=45m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

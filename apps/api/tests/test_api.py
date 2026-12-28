@@ -1,0 +1,92 @@
+from sqlalchemy import select
+from farewander.storage import User
+from farewander.security import token_hash
+
+
+def register(client, username="traveler"):
+    response = client.post("/api/auth/register", json={"username": username, "password": "a-long-test-password"})
+    assert response.status_code == 201
+    return {"X-CSRF-Token": response.json()["csrf_token"]}
+
+
+def test_health_openapi_and_demo_search(client):
+    assert client.get("/api/health").json()["live_enabled"] is False
+    assert client.get("/api/ready").status_code == 200
+    assert client.get("/api/openapi.json").json()["openapi"]
+    response = client.post("/api/search", json={"destinations": ["LAS"]})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["demo"] and not data["bookable"]
+    assert data["trips"][0]["booking_url"] is None
+    assert client.post("/api/search", json={"destinations": ["LAS"]}).json()["cache"] == "hit"
+    assert client.post("/api/search", json={"party": 20}).status_code == 422
+
+
+def test_auth_csrf_wishes_private_and_delete(client):
+    assert client.get("/api/wishes").status_code == 401
+    headers = register(client)
+    with client.app.state.sessions() as db:
+        assert db.scalar(select(User)).password.startswith("scrypt$")
+    cookie = client.cookies.get("fw_session")
+    assert token_hash(cookie) != cookie
+    assert client.post("/api/wishes", json={"name": "Vegas", "search": {}}).status_code == 403
+    payload = {"name": "Vegas", "search": {"destinations": ["LAS"]}}
+    result = client.post("/api/wishes", json=payload, headers=headers)
+    assert result.status_code == 201
+    wish_id = result.json()["id"]
+    assert len(client.get("/api/wishes").json()["wishes"]) == 1
+    preview = client.get(f"/api/wishes/{wish_id}/preview").json()
+    assert preview["delivery"] == "disabled" and preview["alerts"][0]["demo"]
+    assert client.put(f"/api/wishes/{wish_id}", json={**payload, "name": "Renamed"}, headers=headers).status_code == 200
+    assert client.post("/api/auth/logout", headers=headers).status_code == 204
+    second = register(client, "someone_else")
+    assert client.get(f"/api/wishes/{wish_id}").status_code == 404
+    assert client.get(f"/api/wishes/{wish_id}/preview").status_code == 404
+    assert client.delete(f"/api/wishes/{wish_id}", headers=second).status_code == 404
+    assert client.get("/api/wishes").json()["wishes"] == []
+    assert client.delete("/api/account", headers=second).status_code == 204
+    assert client.get("/api/auth/me").status_code == 401
+    login = client.post("/api/auth/login", json={"username": "traveler", "password": "a-long-test-password"})
+    assert login.status_code == 200
+    headers = {"X-CSRF-Token": login.json()["csrf_token"]}
+    assert client.delete(f"/api/wishes/{wish_id}", headers=headers).status_code == 204
+
+
+def test_admin_disabled_or_authenticated(client, monkeypatch):
+    assert client.get("/api/admin/diagnostics").status_code == 401
+    good = {"Authorization": "Bearer test-admin-" + "a" * 32}
+    data = client.get("/api/admin/diagnostics", headers=good).json()
+    assert data["provider"]["live_enabled"] is False
+    monkeypatch.delenv("ADMIN_TOKEN")
+    assert client.get("/api/admin/diagnostics", headers=good).status_code == 401
+
+
+def test_security_headers_origin_and_size(client):
+    assert client.post("/api/search", json={}, headers={"Origin": "https://evil.invalid"}).status_code == 403
+    assert client.post("/api/search", content=b"x" * 65537).status_code == 413
+    assert client.get("/api/health").headers["x-content-type-options"] == "nosniff"
+    assert client.post("/api/auth/register", json={"username": "tester", "password": "short"}).status_code == 422
+
+
+def test_rate_limit(client):
+    for _ in range(120):
+        assert client.get("/api/health").status_code == 200
+    limited = client.get("/api/health")
+    assert limited.status_code == 429 and limited.headers["retry-after"] == "60"
+
+
+def test_provider_error_isolation(client):
+    def fail(query):
+        raise RuntimeError("sensitive-provider-error")
+    client.app.state.provider.search = fail
+    result = client.post("/api/search", json={})
+    assert result.status_code == 503 and "sensitive" not in result.text
+    assert client.get("/api/health").status_code == 200
+
+
+def test_unknown_provider_fails_closed(monkeypatch):
+    import pytest
+    from farewander.main import create_app
+    monkeypatch.setenv("FARE_PROVIDER", "live")
+    with pytest.raises(RuntimeError):
+        create_app()
