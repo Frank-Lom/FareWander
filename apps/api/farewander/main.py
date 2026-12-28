@@ -180,7 +180,8 @@ def create_app(database_url=None):
         app.state.metrics["provider_failures"] += len(unavailable)
         if unavailable:
             failures = [{"source": source.adapter.name,
-                         "failure_code": source.last_failure_code or "provider_unavailable"}
+                         "failure_code": source.last_failure_code or "provider_unavailable",
+                         "diagnostic": source.last_diagnostic}
                         for source in app.state.providers.sources
                         if source.adapter.name in unavailable]
             logger.warning(json.dumps({"event": "provider_unavailable", "failures": failures}))
