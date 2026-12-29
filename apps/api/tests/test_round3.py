@@ -112,5 +112,5 @@ def test_discord_encryption_explicit_queue_and_at_most_once(client, monkeypatch)
         assert drain(db, datetime.now(UTC), transport) == 1
         assert drain(db, datetime.now(UTC), transport) == 0
         assert db.scalar(select(DiscordJob)).state == "delivered"
-    assert delivered == [(address, "FareWander DEMO · Discord notification test.")]
+    assert delivered == [(address, "FareWander TEST · Discord notification test.")]
     assert client.delete("/api/account", headers=headers).status_code == 204
