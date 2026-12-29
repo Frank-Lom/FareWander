@@ -96,7 +96,7 @@ test('account, saved dream trips and protected diagnostics', async ({ page }) =>
   await page.getByRole('link', { name: 'Diagnostics', exact: true }).click();
   await page.getByLabel('Administrator token').fill('invalid');
   await page.getByRole('button', { name: 'View protected diagnostics' }).click();
-  await expect(page.locator('.message[role=alert]')).toContainText('Admin authentication required');
+  await expect(page.locator('.message[role=alert]')).toContainText('Administrator account required');
 });
 
 test('API failure exposes an actionable error', async ({ page }) => {
