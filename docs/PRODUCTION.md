@@ -361,3 +361,19 @@ confirms live results in that response only; it does not establish full route
 coverage or confirm later inventory. Fixture data remains available only in
 explicit fixture mode. No account preferences were written during this audit;
 production had no owner account or saved wishes at that time.
+
+### Round 7 application rollout
+
+Commit `16b60530bd46d334186119af1ec659f2d28a62d1` passed GitHub Actions run
+[52429678374](https://github.com/Frank-Lom/FareWander/actions/runs/52429678374).
+The `0005` account-preferences migration was applied. API, web and worker were
+recreated with targeted Compose commands; PostgreSQL and Redis remained running.
+No Nginx, certificate, firewall, DNS or ingress settings changed. API/web report
+healthy; worker is running. A bounded post-rollout two-adult DFW–LAS search for
+2026-12-30 returned 22 unofficial, partial provider observations, `demo: false`,
+`bookable: false`, and a Frontier recheck URL. Cloudflare readiness returned
+HTTP 200 over IPv4 and IPv6, and www preserved the encoded path/query while
+redirecting to apex. API health responses remain `private, no-store`. TCP 80
+has no listener; TCP 443 remains at Nginx. Available RAM was 667 MiB before
+transient cleanup and 692 MiB after; disk had 13 GiB free. Container memory:
+web 38 MiB, API 81 MiB, worker 70 MiB, Redis 10 MiB and PostgreSQL 41 MiB.
