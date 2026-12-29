@@ -94,6 +94,9 @@ class Quote(Model):
     stops: int | None = Field(default=None, ge=0, le=3)
     price_basis: Literal["per_person", "party_total", "unknown"] = "per_person"
     capacity: int = Field(ge=0)
+    remaining_seats: int | None = Field(default=None, ge=0)
+    inventory_status: Literal["reported_sufficient", "reported_insufficient", "unknown", "not_applicable"] = "not_applicable"
+    booking_url: str | None = None
     return_status: ReturnStatus = ReturnStatus.ELIGIBLE
     source: str = "fixture"
     confidence: Literal["demo", "provider_observed", "user_submitted", "verified", "unverified"] = "demo"
@@ -172,6 +175,34 @@ class Search(Model):
         return self
 
 
+class AccountPreferences(Model):
+    home_origin: str = "DFW"
+    nearby_origins: list[str] = Field(default_factory=list, max_length=7)
+    favorite_destinations: list[str] = Field(default_factory=list, max_length=12)
+
+    @field_validator("home_origin")
+    @classmethod
+    def airport_code(cls, value):
+        value = value.strip().upper()
+        if len(value) != 3 or not value.isascii() or not value.isalpha():
+            raise ValueError("Use a three-letter airport code")
+        return value
+
+    @field_validator("nearby_origins", "favorite_destinations")
+    @classmethod
+    def airport_codes(cls, values):
+        result = [value.strip().upper() for value in values]
+        if any(len(value) != 3 or not value.isascii() or not value.isalpha() for value in result):
+            raise ValueError("Use three-letter airport codes")
+        return list(dict.fromkeys(result))
+
+    @model_validator(mode="after")
+    def distinct_origins(self):
+        if self.home_origin in self.nearby_origins:
+            raise ValueError("Nearby airports must not include the home airport")
+        return self
+
+
 class Trip(Model):
     id: str
     outbound: Quote
@@ -190,7 +221,7 @@ class Trip(Model):
     currency: Literal["USD"] = "USD"
     demo: bool = True
     bookable: Literal[False] = False
-    booking_url: None = None
+    booking_url: str | None = None
     alternate_return: bool = False
     baggage_included: None = None
 

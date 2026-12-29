@@ -52,6 +52,24 @@ def test_auth_csrf_wishes_private_and_delete(client):
     assert client.delete(f"/api/wishes/{wish_id}", headers=headers).status_code == 204
 
 
+def test_account_airport_preferences_are_private_and_validated(client):
+    assert client.get("/api/account/preferences").status_code == 401
+    headers = register(client)
+    assert client.get("/api/account/preferences").json() == {
+        "home_origin": "DFW", "nearby_origins": [], "favorite_destinations": [],
+    }
+    saved = client.put("/api/account/preferences", headers=headers, json={
+        "home_origin": "DFW", "nearby_origins": ["DEN", "DAL"],
+        "favorite_destinations": ["LAS", "DTW", "SRQ", "MCO", "JFK", "LGA", "EWR"],
+    })
+    assert saved.status_code == 200
+    assert client.get("/api/account/preferences").json()["nearby_origins"] == ["DEN", "DAL"]
+    assert client.put("/api/account/preferences", headers=headers, json={
+        "home_origin": "DFW", "nearby_origins": ["DFW"],
+    }).status_code == 422
+    assert client.put("/api/account/preferences", json={"home_origin": "BAD"}).status_code == 403
+
+
 def test_admin_disabled_or_authenticated(client, monkeypatch):
     assert client.get("/api/admin/diagnostics").status_code == 401
     good = {"Authorization": "Bearer test-admin-" + "a" * 32}

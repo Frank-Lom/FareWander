@@ -9,7 +9,6 @@ from pydantic import BaseModel, Field, SecretStr, model_validator
 PROVIDER_CAPABILITIES = {
     "frontier_gowild": {"pass"},
     "frontier_paid": {"paid"},
-    "frontier_flights_sdk": {"pass", "paid", "award"},
     "duffel_travelport": {"paid"},
     "oag_schedules": {"schedule"},
     "flightaware_status": {"schedule", "status"},

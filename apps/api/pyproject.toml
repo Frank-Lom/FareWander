@@ -2,7 +2,7 @@
 name = "farewander-api"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["fastapi", "uvicorn", "sqlalchemy", "alembic", "psycopg[binary]", "redis", "cryptography", "pywebpush", "flights @ https://github.com/ericchansen/flights/archive/090f4247dc334aa8a6fc240fc0b7633fe4f962d8.zip"]
+dependencies = ["fastapi", "uvicorn", "sqlalchemy", "alembic", "psycopg[binary]", "redis", "cryptography", "pywebpush"]
 [project.optional-dependencies]
 dev = ["pytest", "httpx", "ruff", "pip-audit"]
 [tool.pytest.ini_options]

@@ -45,7 +45,7 @@ export default function DiscordSettings({ api, csrf }: { api: RequestApi; csrf: 
   return <section className="preferences" aria-labelledby="discord-title">
     <h2 id="discord-title">Discord notifications</h2>
     {state?.enabled ? <>
-      <p>Save a webhook and opt individual wishes in. Demo matches always carry a demo label.</p>
+      <p>Save a webhook and opt individual wishes in. Test messages are marked as tests; fare alerts identify the source and observation time.</p>
       <form onSubmit={event => { void update('PUT', event); }}>
         <div className="filter-row">
           <label>Discord webhook URL

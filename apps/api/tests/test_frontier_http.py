@@ -173,6 +173,9 @@ def test_frontier_http_preserves_fare_tiers_segments_party_and_provenance():
     assert paid.segments[0].taxes_cents is None and paid.segments[0].mandatory_fees_cents is None
     gowild = next(quote for quote in quotes if quote.fare_tier == "go_wild")
     assert gowild.reported_total_cents == gowild.total == 1875 and gowild.capacity == 3
+    assert gowild.inventory_status == "reported_sufficient" and gowild.remaining_seats == 3
+    assert paid.booking_url.startswith("https://booking.flyfrontier.com/Flight/InternalSelect?")
+    assert parse_qs(urlsplit(paid.booking_url).query)["ADT"] == ["2"]
     award = next(quote for quote in quotes if quote.fare_mode == "award")
     assert award.miles == 15000 and award.miles_fees_cents == 560
     assert all(quote.source == adapter.name and quote.confidence == "provider_observed" for quote in quotes)
@@ -196,6 +199,7 @@ def test_http_adapter_preserves_party_specific_gowild_offer_with_unknown_remaini
     quotes = normalize_flights([flight(seats=None)], "DFW", "LAS", 2, datetime.now(UTC))
     gowild = next(quote for quote in quotes if quote.fare_tier == "go_wild")
     assert gowild.capacity == 2
+    assert gowild.remaining_seats is None and gowild.inventory_status == "unknown"
     assert "exact remaining GoWild seats may be undisclosed" in gowild.conditions
 
 
@@ -492,7 +496,6 @@ def test_provider_pool_stops_after_denial_and_honors_retry_after():
 
 def test_runtime_can_select_http_provider_without_network_or_secret_configuration(monkeypatch):
     monkeypatch.setenv("FARE_PROVIDER", "frontier_http")
-    monkeypatch.delenv("FRONTIER_SDK_ACCESS_PERMITTED", raising=False)
     pool, provider, demo = make_provider_pool(SearchCache())
     assert isinstance(provider, FrontierHTTPAdapter)
     assert demo is False and pool.demo is False
@@ -500,3 +503,9 @@ def test_runtime_can_select_http_provider_without_network_or_secret_configuratio
     assert provider.request_budget(Search(origins=["DFW"], destinations=["LAS"],
                                           start_date=date(2026, 12, 29), end_date=date(2026, 12, 29),
                                           trip_type="one_way")) == 2
+
+
+def test_runtime_rejects_removed_frontier_sdk_provider(monkeypatch):
+    monkeypatch.setenv("FARE_PROVIDER", "frontier_flights_sdk")
+    with pytest.raises(RuntimeError, match="fixture or frontier_http"):
+        make_provider_pool(SearchCache())

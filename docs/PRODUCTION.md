@@ -348,3 +348,16 @@ cache, recently reused for this deployment. The cache was retained because
 disk has more than 15 GiB free and removing it would force repeated dependency
 builds. Net root-disk use rose about 419 MiB for the release images and build
 cache. No production data or secret files were removed.
+
+### Round 7 provider audit (2026-12-29)
+
+The currently configured production provider is `frontier_http`, not the fixture
+provider described in the dated Round 3/4 snapshots above. A bounded public
+search for DFW–LAS on 2026-12-30 for two travelers returned 22 observed trip
+rows with `demo: false`, `bookable: false`, source `frontier_http_unofficial`,
+a provider observation timestamp and `complete: false`. The UI identifies the
+results as unofficial and partial, and provides Frontier recheck links. This
+confirms live results in that response only; it does not establish full route
+coverage or confirm later inventory. Fixture data remains available only in
+explicit fixture mode. No account preferences were written during this audit;
+production had no owner account or saved wishes at that time.

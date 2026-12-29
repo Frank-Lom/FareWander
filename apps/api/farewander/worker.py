@@ -1,4 +1,4 @@
-"""Bounded fixture scans. python -m farewander.worker [--once]. Discord delivery is opt-in."""
+"""Bounded saved-wish scans. python -m farewander.worker [--once]. Delivery is opt-in."""
 import argparse
 import json
 import os

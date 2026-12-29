@@ -12,7 +12,6 @@ charset-normalizer==3.5.3
 click==8.5.1
 cryptography==51.0.1
 fastapi==0.168.5
-flights @ https://github.com/ericchansen/flights/archive/090f4247dc334aa8a6fc240fc0b7633fe4f962d8.zip
 frozenlist==1.8.0
 h11==0.16.0
 http-ece==1.2.3
@@ -20,7 +19,6 @@ idna==3.22
 mako==1.4.3
 markupsafe==3.0.4
 multidict==7.3.0
-opentelemetry-api==1.46.2
 propcache==0.5.4
 psycopg==3.3.11
 psycopg-binary==3.3.11

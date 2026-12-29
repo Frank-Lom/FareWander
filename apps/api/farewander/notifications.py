@@ -1,4 +1,4 @@
-"""Demo outbox only. No webhook secrets, network transport or actual notifications."""
+"""Fare-alert deduplication and safe notification previews."""
 import hashlib
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo

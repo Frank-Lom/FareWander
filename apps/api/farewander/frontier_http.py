@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, Request, build_opener
 
-from .frontier_sdk import classify_failure
+from .provider_diagnostics import classify_failure
 from .models import Quote, ReturnStatus, Search, Segment, ZONES
 from .providers import ProviderFailure
 
@@ -70,6 +70,13 @@ def parse_seats(value):
         return max(0, value)
     match = re.search(r"\d+", str(value or ""))
     return int(match.group()) if match else None
+
+
+def booking_search_url(origin, destination, travel_date, party):
+    params = urlencode({"o1": origin, "d1": destination,
+                        "dd1": travel_date.strftime("%b %d, %Y"), "ADT": party,
+                        "mon": "true", "promo": ""})
+    return f"{BASE_URL}?{params}"
 
 
 def parse_flightdata(page, partial_errors=None):
@@ -280,6 +287,8 @@ def _normalize_flight(flight, origin, destination, party, observed_at, travel_da
     seats = parse_seats(flight.get("goWildFareSeatsRemaining"))
     common = {
         "segments": segments, "stops": stops, "capacity": party,
+        "booking_url": booking_search_url(origin, destination, segments[0].departure.date(), party),
+        "inventory_status": "not_applicable",
         "return_status": ReturnStatus.UNKNOWN,
         "source": "frontier_http_unofficial", "confidence": "provider_observed",
         "observed_at": observed_at, "currency": "USD",
@@ -312,7 +321,9 @@ def _normalize_flight(flight, origin, destination, party, observed_at, travel_da
             id=f"{origin}-{destination}-{segments[0].departure.date()}-{flight_number}-go_wild",
             fare_mode="pass", fare_tier="go_wild", reported_total_cents=gowild,
             price_basis="per_person", capacity=seats if seats is not None else party,
-            **{key: value for key, value in common.items() if key != "capacity"},
+            remaining_seats=seats,
+            inventory_status="unknown" if seats is None else "reported_sufficient",
+            **{key: value for key, value in common.items() if key not in {"capacity", "inventory_status"}},
         ))
     try:
         miles = miles_amount(flight.get("milesFare"))

@@ -33,7 +33,7 @@ test('account, saved dream trips and protected diagnostics', async ({ page }) =>
   await page.getByLabel('Password · at least 12 characters').fill('long-browser-test-password');
   await page.getByRole('button', { name: 'Create account', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Import a fare observation' })).toBeVisible();
-  await page.getByLabel('Frontier SDK shaped quote JSON').fill(JSON.stringify({
+  await page.getByLabel('User-obtained fare quote JSON').fill(JSON.stringify({
     record_kind: 'day_fare', provider: 'Frontier', origin: 'DFW', destination: 'LAS', date: '2027-01-15',
     standard_fare: '120.00', saver_fare: '19.00', party_size: 2, price_basis: 'per_person',
   }));
@@ -42,12 +42,12 @@ test('account, saved dream trips and protected diagnostics', async ({ page }) =>
   await expect(page.locator('.wish-card').filter({ hasText: 'Claimed source: Frontier' })).toContainText('$19.00 per traveler');
   await page.getByRole('button', { name: 'Delete private observation' }).click();
   await expect(page.getByText('USER SUPPLIED · UNVERIFIED')).toHaveCount(0);
-  await expect(page.getByRole('heading', { name: 'New wish & demo alert preferences' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'New wish & alert preferences' })).toBeVisible();
   await page.getByLabel('Wish name', { exact: true }).fill('Desert daydream');
-  await page.getByRole('button', { name: 'Save demo wish' }).click();
+  await page.getByRole('button', { name: 'Save wish' }).click();
   await expect(page.getByRole('heading', { name: 'Desert daydream' })).toBeVisible();
-  await page.getByRole('button', { name: 'Preview demo alerts' }).click();
-  await expect(page.getByRole('heading', { name: 'Demo alert preview · nothing sent' })).toBeVisible();
+  await page.getByRole('button', { name: 'Preview notification' }).click();
+  await expect(page.getByRole('heading', { name: 'Notification preview · nothing sent' })).toBeVisible();
   await page.getByRole('link', { name: 'Open and edit search' }).click();
   await expect(page.getByRole('button', { name: 'Update dream trip' })).toBeVisible();
   await page.getByLabel('Dream trip name').fill('Desert weekend');

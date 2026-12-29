@@ -4,7 +4,7 @@
 
 FareWander is an open-source, self-hostable flight discovery and trip-matching platform. The initial focus is Frontier Airlines GoWild Pass travel, with a provider-agnostic architecture designed to accommodate other fare sources later.
 
-> **Status:** Project initialization. **Live GoWild data access is not yet verified.** Never present simulated results as bookable fares.
+> **Status:** Production uses bounded, unofficial read-only Frontier HTTP observations through the existing provider interface. Availability and terms are not guaranteed by Frontier; results remain unbookable and are clearly separated from development fixtures.
 
 ## Product direction
 
@@ -55,11 +55,14 @@ See [AGENTS.md](AGENTS.md) for Codex implementation instructions and [docs/PROJE
 
 We welcome issues, bug reports, and contributions. Avoid adding anything that impersonates or suggests affiliation with Frontier Airlines. FareWander is independent and unaffiliated.
 
-## Round 1 implementation
+## Current implementation
 
-Fixture discovery, responsive trip details, accounts, private saved wishes,
-demo alert previews and protected diagnostics are implemented. All flight data
-is synthetic; there is no live provider or booking action.
+Production searches use the configured `frontier_http` provider. Returned fares
+are observations, not confirmed inventory or reservations. Fixture data is
+available only when the operator explicitly selects fixture mode; it is marked
+synthetic and cannot appear in production provider searches. Signed-in users
+can set private home and nearby airports, save wishes, and opt into notifications.
+The application links back to Frontier search for rechecking and does not book.
 
 - [Local setup and checks](docs/DEVELOPMENT.md)
 - [Architecture and scope decisions](docs/ARCHITECTURE.md)

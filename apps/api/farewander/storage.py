@@ -17,6 +17,12 @@ class User(Base):
     active: Mapped[bool] = mapped_column(default=True, server_default="true")
 
 
+class AccountPreference(Base):
+    __tablename__ = "account_preferences"
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    value: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
 class Session(Base):
     __tablename__ = "sessions"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)

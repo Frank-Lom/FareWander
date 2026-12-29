@@ -171,7 +171,7 @@ def ranked_trips(query: Search, quotes: list[Quote], *, limit=None, known_price_
                           outbound_party_cents=out.total * query.party if out.total is not None else None,
                           award_miles_per_person=miles_person,
                           award_miles_party=miles_person * query.party if miles_person is not None else None,
-                          source=source, confidence=confidence,
+                          source=source, confidence=confidence, booking_url=out.quote.booking_url,
                           demo=out.quote.confidence == "demo" and (not back or back.quote.confidence == "demo")))
     return trips, count
 

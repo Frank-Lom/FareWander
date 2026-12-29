@@ -26,11 +26,11 @@ from .discord import DiscordSettings, cipher, protect, schedule
 from .delivery import email_ready, push_ready
 from .fare_imports import FareModelInput, import_hash, normalize_fare_model
 from .matching import ranked_trips
-from .models import AIRPORTS, Search, SearchResponse, WishInput
+from .models import AIRPORTS, AccountPreferences, Search, SearchResponse, WishInput
 from .notifications import preview
 from .runtime_provider import make_provider_pool
 from .security import Credentials, password_hash, password_valid, token_hash
-from .storage import (AdminAudit, AlertEvent, DeliveryJob, DiscordChannel, DiscordJob, FareChange, FareObservation,
+from .storage import (AccountPreference, AdminAudit, AlertEvent, DeliveryJob, DiscordChannel, DiscordJob, FareChange, FareObservation,
                       NotificationPreference, ProviderConfig, PushSubscription, RuntimeSetting, ScanRun,
                       Session, User, Wish, WorkerState, make_database)
 from .storage import UserFareImport
@@ -167,7 +167,25 @@ def create_app(database_url=None):
 
     @app.get("/api/airports")
     def airports():
-        return {"airports": AIRPORTS, "note": "Example presets only; arbitrary IATA codes accepted. Fixture coverage is limited."}
+        return {"airports": AIRPORTS, "note": "Airport presets only; provider coverage varies by airport and date."}
+
+    @app.get("/api/account/preferences")
+    def get_account_preferences(session=Depends(current_user), db=Depends(db_session)):
+        row = db.get(AccountPreference, session.user_id)
+        value = AccountPreferences.model_validate(row.value if row else {}).model_dump()
+        return value
+
+    @app.put("/api/account/preferences")
+    def put_account_preferences(payload: AccountPreferences, session=Depends(current_user),
+                                db=Depends(db_session)):
+        row = db.get(AccountPreference, session.user_id, with_for_update=True)
+        if row is None:
+            row = AccountPreference(user_id=session.user_id, value=payload.model_dump())
+            db.add(row)
+        else:
+            row.value = payload.model_dump()
+        db.commit()
+        return payload.model_dump()
 
     def search_results(query):
         key = app.state.providers.key(query)
@@ -263,7 +281,8 @@ def create_app(database_url=None):
     @app.get("/api/wishes")
     def list_wishes(session=Depends(current_user), db=Depends(db_session)):
         wishes = db.scalars(select(Wish).where(Wish.user_id == session.user_id).order_by(Wish.created_at)).all()
-        return {"wishes": [{"id": w.id, **w.payload, "created_at": w.created_at} for w in wishes], "mode": "demo"}
+        mode = "demo" if app.state.demo else "provider_observed"
+        return {"wishes": [{"id": w.id, **w.payload, "created_at": w.created_at} for w in wishes], "mode": mode}
 
     @app.post("/api/account/fare-observations", status_code=201)
     def import_fare_observation(payload: FareModelInput, session=Depends(current_user), db=Depends(db_session)):
@@ -306,7 +325,7 @@ def create_app(database_url=None):
         wish = Wish(id=uuid4().hex, user_id=session.user_id, payload=payload.model_dump(mode="json"))
         db.add(wish)
         db.commit()
-        return {"id": wish.id, **wish.payload, "mode": "demo"}
+        return {"id": wish.id, **wish.payload, "mode": "demo" if app.state.demo else "provider_observed"}
 
     def owned(wish_id, session, db):
         wish = db.get(Wish, wish_id)
@@ -317,14 +336,14 @@ def create_app(database_url=None):
     @app.get("/api/wishes/{wish_id}")
     def get_wish(wish_id: str, session=Depends(current_user), db=Depends(db_session)):
         wish = owned(wish_id, session, db)
-        return {"id": wish.id, **wish.payload, "mode": "demo"}
+        return {"id": wish.id, **wish.payload, "mode": "demo" if app.state.demo else "provider_observed"}
 
     @app.put("/api/wishes/{wish_id}")
     def update_wish(wish_id: str, payload: WishInput, session=Depends(current_user), db=Depends(db_session)):
         wish = owned(wish_id, session, db)
         wish.payload = payload.model_dump(mode="json")
         db.commit()
-        return {"id": wish.id, **wish.payload, "mode": "demo"}
+        return {"id": wish.id, **wish.payload, "mode": "demo" if app.state.demo else "provider_observed"}
 
     @app.delete("/api/wishes/{wish_id}", status_code=204)
     def remove_wish(wish_id: str, session=Depends(current_user), db=Depends(db_session)):
@@ -513,7 +532,7 @@ def create_app(database_url=None):
         channel = db.get(DiscordChannel, session.user_id, with_for_update=True)
         if not channel:
             raise HTTPException(404, "Configure a Discord webhook first")
-        if not schedule(db, channel, datetime.now(UTC), "FareWander DEMO · Discord notification test."):
+        if not schedule(db, channel, datetime.now(UTC), "FareWander TEST · Discord notification test."):
             raise HTTPException(429, "Wait at least one minute between test notifications")
         return {"status": "queued"}
 
