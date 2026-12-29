@@ -14,6 +14,11 @@ test('demo discovery, detail, budget, empty state and accessibility', async ({ p
   const axe = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
   expect(axe.violations).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBeTruthy();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByRole('heading', { name: 'Find your next somewhere.' })).toBeVisible();
+  await expect(page.locator('.search-panel')).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBeTruthy();
+  await page.setViewportSize({ width: 1280, height: 900 });
   await page.getByLabel('Destination airport codes').fill('');
   await page.getByLabel('Destination airport codes').pressSequentially('LAS, DTW');
   await expect(page.getByLabel('Destination airport codes')).toHaveValue('LAS, DTW');
