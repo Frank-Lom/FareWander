@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import redis
 from sqlalchemy import case, delete, func, select
 from .cache import SearchCache
+from .bts_route_catalog import fetch_bts_candidates, import_bts_candidates
 from .delivery import drain_deliveries, queue_for_wish
 from .discord import cipher, drain, schedule, schedule_webhook, trip_message
 from .history import record_observation, scope_key, trim_history
@@ -27,6 +28,42 @@ def blocking_redis_client(url):
     return redis.Redis.from_url(url, socket_connect_timeout=0.3, socket_timeout=35) if url else None
 
 
+def refresh_bts_catalog(db, schedule_config, now):
+    """Refresh historical route candidates at most once per configured window."""
+    days = min(90, max(14, int(schedule_config.get("discovery_catalog_refresh_days", 30))))
+    row = db.get(RuntimeSetting, "route_catalog_refresh", with_for_update=True)
+    state = dict(row.value) if row else {}
+    if state.get("refreshed_at"):
+        try:
+            if datetime.fromisoformat(state["refreshed_at"]) > now - timedelta(days=days):
+                return 0
+        except (TypeError, ValueError):
+            pass
+    if state.get("last_attempt_at"):
+        try:
+            if state.get("status") == "error" and datetime.fromisoformat(
+                    state["last_attempt_at"]) > now - timedelta(hours=24):
+                return 0
+        except (TypeError, ValueError):
+            pass
+    try:
+        routes = fetch_bts_candidates()
+        count = import_bts_candidates(db, routes, refreshed_at=now)
+        return count
+    except Exception as exc:
+        stamp = now.isoformat()
+        state.update({"source": "US DOT BTS TranStats T-100 Segment", "status": "error",
+                      "route_kind": "historical_candidate", "last_attempt_at": stamp,
+                      "error_type": type(exc).__name__})
+        if row is None:
+            row = RuntimeSetting(key="route_catalog_refresh", value=state, updated_at=stamp)
+            db.add(row)
+        else:
+            row.value, row.updated_at = state, stamp
+        db.commit()
+        return 0
+
+
 def scan_route_candidates(db, pool, schedule_config, now, history_days, provider_enabled=True):
     """Run a small rotating candidate queue only after explicit owner enablement."""
     if not provider_enabled or not schedule_config.get("discovery_enabled", False) or pool.demo:
@@ -34,6 +71,7 @@ def scan_route_candidates(db, pool, schedule_config, now, history_days, provider
     budget = min(6, max(0, int(schedule_config.get("discovery_budget_per_run", 0))))
     if not budget:
         return 0
+    horizon = min(60, max(1, int(schedule_config.get("discovery_horizon_days", 14))))
     source = next((item for item in pool.sources if not item.capabilities.demo
                    and hasattr(item.adapter, "search")), None)
     if source is None or pool._blocked(source):
@@ -61,12 +99,13 @@ def scan_route_candidates(db, pool, schedule_config, now, history_days, provider
         cursor = db.get(RuntimeSetting, "discovery_cursor", with_for_update=True)
         state = cursor.value if cursor else {"offset": 0, "day_offset": 0}
         offset = int(state.get("offset", 0)) % count
-        day_offset = int(state.get("day_offset", 0)) % 14
+        day_offset = int(state.get("day_offset", 0)) % horizon
         rows = list(db.scalars(candidates_query.offset(offset).limit(budget)))
-        if len(rows) < budget and count > len(rows):
-            rows += list(db.scalars(candidates_query.limit(budget - len(rows))))
         next_offset = 0 if offset + len(rows) >= count else offset + len(rows)
-        next_day = (day_offset + 1) % 14
+        # Route and date cursors advance independently. This prevents the
+        # route-batch count from pinning repeated route groups to a subset of
+        # the 14 discovery dates.
+        next_day = (day_offset + 1) % horizon
         if cursor is None:
             cursor = RuntimeSetting(key="discovery_cursor", value={}, updated_at=now.isoformat())
             db.add(cursor)
@@ -96,7 +135,7 @@ def scan_route_candidates(db, pool, schedule_config, now, history_days, provider
                        end_date=datetime.fromisoformat(task.travel_date).date(), trip_type="one_way",
                        party=task.party, fare_mode="mixed", min_stay_hours=0)
         observations, _ = pool.observe(query, demo=False)
-        now_check = datetime.now(UTC)
+        now_check = now
         if not observations:
             if source.last_failure_code == "budget_exhausted":
                 task.state, task.updated_at = "queued", now_check.isoformat()
@@ -131,6 +170,8 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
     scanned = queued = 0
     discovery_scanned = 0
     with sessions() as db:
+        if pool is None:
+            pool, _, _ = make_provider_pool(SearchCache(os.getenv("REDIS_URL")))
         run = db.get(ScanRun, scan_id, with_for_update=True) if scan_id else None
         if run:
             run.status, run.started_at = "running", now.isoformat()
@@ -153,6 +194,9 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
         audit_days = min(365, max(1, int(schedule_config.get("audit_days", 90))))
         channels_row = db.get(RuntimeSetting, "notification_channels")
         channels = channels_row.value if channels_row else {}
+        if (schedule_config.get("discovery_enabled", False)
+                and schedule_config.get("discovery_catalog_auto_update", False) and not pool.demo):
+            refresh_bts_catalog(db, schedule_config, now)
         db.execute(delete(Session).where(Session.expires < int(now.timestamp())))
         db.execute(delete(AlertEvent).where(AlertEvent.created_at < (now - timedelta(days=30)).isoformat()))
         db.execute(delete(ScanTask).where(ScanTask.updated_at < (now - timedelta(days=90)).isoformat()))
@@ -174,8 +218,6 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
                                       .limit(max_wishes - len(wishes))))
         matches = {}
         recorded = set()
-        if pool is None:
-            pool, _, _ = make_provider_pool(SearchCache(os.getenv("REDIS_URL")))
         for source in pool.sources:
             if not source.capabilities.demo:
                 if hasattr(source.capabilities, "requests_per_minute"):

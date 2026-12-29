@@ -176,6 +176,58 @@ def test_operator_discovery_queue_runs_without_users_and_rotates_candidates(clie
     assert len(pool.calls) == 4
 
 
+def test_candidate_discovery_covers_every_route_across_all_14_dates_without_starvation(client):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    class Adapter:
+        name = "mock_live_provider"
+
+        def search(self, query):
+            raise AssertionError("ProviderPool mock should own observation calls")
+
+    class Pool:
+        demo = False
+
+        def __init__(self):
+            self.calls = []
+            self.sources = [SimpleNamespace(adapter=Adapter(),
+                capabilities=SimpleNamespace(demo=False), access_blocked=False,
+                retry_at=0, last_failure_code=None)]
+
+        def _blocked(self, source):
+            return False
+
+        def observe(self, query, *, demo):
+            self.calls.append(query)
+            stamp = datetime.now(UTC).isoformat()
+            return [Observation("mock_live_provider", stamp, stamp, [], False, False)], []
+
+    pool = Pool()
+    origin, destinations = "DFW", ["LAS", "MCO", "DEN", "DTW", "SRQ"]
+    with client.app.state.sessions() as db:
+        for destination in destinations:
+            db.add(ObservedRoute(id=f"coverage-{destination}", source="operator_supplied",
+                route_kind="candidate", origin=origin, destination=destination,
+                first_seen="2026-12-29T00:00:00+00:00", last_seen="2026-12-29T00:00:00+00:00",
+                observations=0, enabled=True))
+        db.add(RuntimeSetting(key="schedule", value={"interval_seconds": 43200,
+            "max_wishes_per_run": 30, "history_days": 30, "audit_days": 90,
+            "discovery_enabled": True, "discovery_catalog_auto_update": False,
+            "discovery_budget_per_run": 2, "discovery_origins": ["DFW"]},
+            updated_at="2026-12-29T00:00:00+00:00"))
+        db.commit()
+
+    start = datetime(2026, 12, 29, tzinfo=UTC)
+    for cycle in range(42):
+        run_once(client.app.state.sessions, now=start, pool=pool)
+    route_dates = {(query.origins[0], query.destinations[0], query.start_date) for query in pool.calls}
+    assert len(route_dates) == len(destinations) * 14
+    assert {day for _, _, day in route_dates} == {start.date() + timedelta(days=i) for i in range(1, 15)}
+    assert all(sum(1 for o, d, _ in route_dates if o == origin and d == destination) == 14
+               for destination in destinations)
+
+
 def test_email_delivery_is_opt_in_deduplicated_and_testable_without_network(client, monkeypatch, tmp_path):
     password_file = tmp_path / "smtp-pass"
     password_file.write_text("fake-test-only")

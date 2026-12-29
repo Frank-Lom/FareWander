@@ -260,27 +260,45 @@ revoke all active sessions. Review other accounts before granting roles.
 
 ### Anywhere route candidates and background discovery
 
-Anywhere search uses two separately labeled sets: `candidate` routes supplied
-by an operator, and `provider_observed` routes returned by a real provider.
-Candidate routes are not evidence that an airline operates the route and do
-not indicate fare or seat availability. The catalog is deliberately incomplete.
-Import only a permitted schedule-derived list or owner-supplied airport pairs
-from `/admin` as JSON, for example `{"routes":["DFW-LAS","DFW-MCO"]}`.
-Each import accepts up to 3,000 distinct `AAA-BBB` pairs. Source attribution
-is retained as `operator_supplied`; repeated imports are deduplicated.
+Anywhere search uses separately labeled `candidate` and `provider_observed`
+routes. Candidate rows are never evidence of current service, a schedule, fare
+or seat availability. The production candidate source is the public [BTS
+TranStats T-100 Segment table](https://www.transtats.bts.gov/DL_SelectFields.aspx?QO_fu146_anzr=Nv4+Pn44vr45&gnoyr_VQ=FMG),
+filtered to Frontier's F9 scheduled-service records with performed departures.
+The importer reads the previous and current reporting years, keeps the latest
+reported period per route, and adds the reverse direction as a separate
+inferred candidate so return searches can be attempted. T-100 reports completed
+monthly segments and is delayed; it does not contain dates/times for future
+flights. International records are included when the BTS table has a U.S.
+endpoint. Foreign-to-foreign flights are outside that source's coverage.
 
-Candidate scanning is off by default and the default per-run budget is zero.
-After importing candidates, an owner can explicitly enable discovery, choose
-up to six checks per scheduled run, and set up to eight priority origin codes.
-The baseline schedule remains 12 hours. The worker rotates across the saved
-candidate list and upcoming travel dates instead of repeatedly favoring only
-the first batch. It uses the existing shared result cache and provider request
-budget, and records each outcome as cached, observed, complete empty,
-partial, or provider unavailable. Successful fare history and scan tasks are
-stored in PostgreSQL and survive service restarts. A blocked provider stops
-the scan. Manual scans do not override those controls. The feature must remain
-disabled until the operator has supplied an appropriate route candidate list
-and explicitly enabled its budget.
+The API/worker use a bounded standard-library downloader (20 MiB archive cap,
+80 MiB expanded CSV cap, schema checks and request timeouts). Automatic catalog
+refresh is operator-controlled in `/admin`, defaults to 30 days when enabled,
+and retries a failed refresh no more than once per 24 hours. Failures preserve
+the last successful catalog and expose only a sanitized error type. Manual
+operator-supplied `AAA-BBB` candidate imports remain available and are kept
+separate from BTS candidates and provider observations.
+
+The scheduler is configurable in `/admin`: baseline interval 12 hours, date
+horizon (default 14 days), party size (default 2), up to six route/date checks
+per run, source refresh interval, and up to eight priority origins. Directional
+rows are independently scheduled. A rotating route cursor plus a separate date
+cursor prevents tail wrapping from repeating the first routes; the current
+cursor, scan tasks and observations persist in PostgreSQL across worker
+restarts. Identical searches continue to use the shared cache and existing
+provider request limits. Outcomes remain `cached`, `observed`, complete
+`empty`, `partial`, or `provider unavailable`; access denial and provider errors
+are not empty inventory.
+
+The dashboard estimates a nominal full route/date cycle as
+`ceil(candidate directions × configured date horizon / route checks per run) ×
+scan interval`. This is a planning estimate; actual scans use a rolling date
+window and shared-cache hits can reduce upstream requests. It also reports the
+priority-origin cycle separately. A full national cycle can be long at the
+conservative six-check-per-12-hour budget, so Anywhere searches can still run
+on demand and the most relevant origins are scanned first. Never interpret an
+unscanned route as unavailable.
 
 ### Discord setup
 
@@ -501,11 +519,10 @@ Commit `6224575209716699449bee82c26751b1fc80d092` passed GitHub Actions run
 [52449363110](https://github.com/Frank-Lom/FareWander/actions/runs/52449363110).
 Migrations `0009` (first-admin password gate) and `0010` (per-user Discord
 webhooks) are applied. The bootstrap endpoint created one `admin` account
-because production had zero users and no administrator. The initial password
-change remains pending until the owner completes `/admin/setup`; the public
-login route rejects the bootstrap credential. Deployments cannot recreate or
-reset the administrator. Retrieve the setup token only through the SSH command
-above. No credential value is recorded here.
+because production had zero users and no administrator. The initial password change was required at setup. The owner subsequently
+confirmed that the administrator password had been changed and that password
+login worked. Deployments never recreate or reset the administrator. The known
+default credential is no longer valid; no credential value is recorded here.
 
 The dashboard now supports account search, status and role changes, password
 resets that revoke sessions, audited application/search limits, runtime
@@ -547,8 +564,8 @@ Cloudflare IPv4/IPv6 sets. Docker publishes no application or data ports.
 | Redis container memory | 11.1 MiB / 80 MiB |
 | PostgreSQL container memory | 46.6 MiB / 192 MiB |
 
-The owner still needs to change the initial administrator password at
-`https://farewander.net/admin/setup`. External Discord delivery requires a
-user to add their own webhook and opt in to a watch; the administrator must
-also enable the global channel before delivery or an explicit test can be
-queued.
+After this Round 9 snapshot, the owner confirmed successful password change
+and administrator login. External Discord delivery still requires each user
+to add their own webhook and opt in to a watch; the administrator controls
+only system-wide availability. No real-channel test should be sent without
+explicit user action.

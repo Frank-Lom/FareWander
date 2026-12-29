@@ -197,7 +197,9 @@ def create_app(database_url=None):
             select(ObservedRoute).where(ObservedRoute.enabled.is_(True))
             .order_by(ObservedRoute.observations.desc(), ObservedRoute.last_seen.desc()).limit(200)))
         now = datetime.now(UTC)
-        return {"complete": False, "source": "operator_candidates_and_provider_observations",
+        return {"complete": False,
+                "source": "bts_historical_candidates_operator_candidates_and_provider_observations",
+                "candidate_notice": "Historical route candidates are not current schedules or fare availability.",
                 "routes": [{"id": row.id, "origin": row.origin, "destination": row.destination,
                             "source": row.source, "route_kind": row.route_kind,
                             "first_seen": row.first_seen, "last_seen": row.last_seen,
@@ -762,7 +764,10 @@ def create_app(database_url=None):
         schedule_row = db.get(RuntimeSetting, "schedule")
         schedule_data = {"interval_seconds": 43200, "max_wishes_per_run": 30,
                          "history_days": 30, "audit_days": 90, "discovery_enabled": False,
+                         "discovery_catalog_auto_update": False,
                          "discovery_budget_per_run": 0, "discovery_origins": [],
+                         "discovery_catalog_refresh_days": 30, "discovery_horizon_days": 14,
+                         "discovery_party": 2,
                          **(schedule_row.value if schedule_row else {})}
         flag_row = db.get(RuntimeSetting, "flags")
         flags = flag_row.value if flag_row else {"maintenance": False, "calendar_enabled": True}
@@ -800,6 +805,19 @@ def create_app(database_url=None):
             ObservedRoute.enabled.is_(True), ObservedRoute.route_kind == "candidate"))
         counts["provider_observed_routes"] = db.scalar(select(func.count(ObservedRoute.id)).where(
             ObservedRoute.enabled.is_(True), ObservedRoute.route_kind == "provider_observed"))
+        route_refresh_row = db.get(RuntimeSetting, "route_catalog_refresh")
+        candidate_budget = int(schedule_data.get("discovery_budget_per_run", 0))
+        discovery_horizon = int(schedule_data.get("discovery_horizon_days", 14))
+        priority_origins = schedule_data.get("discovery_origins", [])
+        priority_routes = (db.scalar(select(func.count(ObservedRoute.id)).where(
+            ObservedRoute.enabled.is_(True), ObservedRoute.route_kind == "candidate",
+            ObservedRoute.origin.in_(priority_origins))) or 0) if priority_origins else 0
+        interval_hours = int(schedule_data.get("interval_seconds", 43200)) / 3600
+        cycle_hours = (int((counts["candidate_routes"] * discovery_horizon + candidate_budget - 1) / candidate_budget)
+                       * interval_hours
+                       if candidate_budget else None)
+        priority_cycle_hours = (int((priority_routes * discovery_horizon + candidate_budget - 1) / candidate_budget)
+                                * interval_hours if candidate_budget and priority_routes else None)
         try:
             if engine.dialect.name == "postgresql":
                 counts["database_bytes"] = db.scalar(select(func.pg_database_size(func.current_database())))
@@ -844,6 +862,20 @@ def create_app(database_url=None):
             "provider_candidates": [{"kind": k, "capabilities": sorted(v)} for k, v in
                                     sorted(PROVIDER_CAPABILITIES.items())],
             "schedule": schedule_data,
+            "route_catalog_status": ({**route_refresh_row.value,
+                                      "priority_route_count": priority_routes,
+                                      "horizon_days": discovery_horizon,
+                                      "estimated_priority_cycle_hours": priority_cycle_hours,
+                                      "estimated_full_cycle_hours": cycle_hours}
+                                     if route_refresh_row else {
+                                         "source": "US DOT BTS TranStats T-100 Segment",
+                                         "status": "not_imported",
+                                         "route_kind": "historical_candidate",
+                                         "route_count": counts["candidate_routes"],
+                                         "priority_route_count": priority_routes,
+                                         "horizon_days": discovery_horizon,
+                                         "estimated_priority_cycle_hours": priority_cycle_hours,
+                                         "estimated_full_cycle_hours": cycle_hours}),
             "application_settings": app_settings,
             "scan_runs": [{"id": run.id, "origin": run.origin, "status": run.status,
                            "requested_at": run.requested_at, "started_at": run.started_at,

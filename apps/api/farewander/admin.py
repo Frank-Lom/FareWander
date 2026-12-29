@@ -87,8 +87,12 @@ class ScheduleUpdate(BaseModel):
     history_days: int = Field(ge=1, le=90)
     audit_days: int = Field(default=90, ge=1, le=365)
     discovery_enabled: bool = False
+    discovery_catalog_auto_update: bool = False
     discovery_budget_per_run: int = Field(default=0, ge=0, le=6)
     discovery_origins: list[str] = Field(default_factory=list, max_length=8)
+    discovery_catalog_refresh_days: int = Field(default=30, ge=14, le=90)
+    discovery_horizon_days: int = Field(default=14, ge=1, le=60)
+    discovery_party: int = Field(default=2, ge=1, le=9)
 
     @field_validator("discovery_origins")
     @classmethod
