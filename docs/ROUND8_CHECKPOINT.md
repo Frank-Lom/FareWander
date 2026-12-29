@@ -1,6 +1,6 @@
 # Round 8 checkpoint
 
-Updated 2026-12-29. GitHub remains the code source of truth.
+Updated 2026-12-29. GitHub remains the code source of truth. Production rollout is on `f2338bc24e66df3b467b888ce8e4e303af1c7f65`.
 
 ## Implemented in the current working tree
 
@@ -12,17 +12,19 @@ Updated 2026-12-29. GitHub remains the code source of truth.
 - Added same-day, weekend, and 1–2 night search presets; arrival-time bounds; and longest-stay sorting.
 - Updated owner dashboard provider state, observed route coverage, and selected route/date task visibility.
 
-## Validation so far
+## Validation and deployment
 
-- API: 74 passed, 1 skipped.
-- Ruff: passed.
-- Alembic upgrade and schema check against disposable SQLite: passed.
-- Web typecheck was unavailable locally because `node_modules` is absent; GitHub CI must validate it.
+- API: 75 passed, 1 skipped; Ruff passed.
+- Alembic upgrade/schema check passed on disposable SQLite; production revision is `0007`.
+- GitHub Actions runs 52434418764 and 52435362268 passed API, web build/typecheck/audit, Playwright and Compose checks.
+- Production API/web/worker are healthy. PostgreSQL and Redis were not restarted. Local Origin CA TLS and public IPv4/IPv6 readiness passed. Port 80 remains unbound; port 443 remains restricted by the existing Cloudflare IPv4/IPv6 sets.
+- Worker health persists a next check 12 hours after its last successful scan. It currently has no active wishes.
+- At the final snapshot, available RAM was 683 MiB and disk free space was 13 GiB. Containers: web 53 MiB, API 84 MiB, worker 69 MiB, Redis 8 MiB, PostgreSQL 35 MiB.
+- Removed an exited project migration container and unreferenced FareWander images. Targeted image and older-than-one-week builder cache cleanup reclaimed 0 bytes because layers remained shared/referenced. Disposable migration test database was removed.
 
-## Remaining
+## Remaining blocker and next action
 
-- Run full GitHub CI; fix any frontend/Compose failures.
-- Commit and push, then wait for CI before deployment.
-- Apply migrations 0006–0007, deploy API/web/worker only, and verify health and actual provider-observed route catalog behavior. Preserve current TLS, ingress, firewall, Redis/PostgreSQL data and provider budgets.
-- Record before/after resource use and remove any temporary project build artifacts created by validation.
-- Production Discord remains disabled until protected owner configuration is supplied; do not send a test message to a real channel.
+- One bounded anonymous scripted `POST /api/search` for two adults, DFW–LAS, 2026-12-30 returned HTTP 403 from `farewander.net`. The response did not identify whether Cloudflare or the application rejected it; no second request was made. The provider was not proven to have run by this attempt.
+- The provider-observed route catalog is currently empty (`GET /api/routes?origin=DFW` returned `complete:false`, no routes). A successful ordinary browser search for an explicit route will seed routes from actual provider observations; unscanned routes remain unknown.
+- Owner action: try a normal search in the website. If it also gets 403, inspect the Cloudflare security event or application response for the exact policy and adjust only that rule if appropriate. No access controls were changed.
+- Production Discord remains disabled until protected owner configuration is supplied. No real-channel test notification was sent.
