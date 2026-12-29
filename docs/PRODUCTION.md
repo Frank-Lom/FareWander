@@ -217,6 +217,50 @@ fees remain unknown. GoWild offers may have undisclosed remaining-seat counts
 and are labeled accordingly. Award fares appear only when actual mileage and
 fee fields are returned.
 
+### Booking-window-aware discovery
+
+The optional worker discovery queue targets GoWild's published standard
+windows in the origin airport's local calendar: tomorrow for domestic routes
+and ten days out for routes with an international endpoint. Frontier also says
+some eligible early-booking offers may appear sooner for an additional charge;
+those are a separate low-frequency tier and are never assumed to exist. See
+Frontier's [booking window guidance](https://faq.flyfrontier.com/help/can-i-book-flights-in-advance)
+and [GoWild international terms](https://faq.flyfrontier.com/help/can-i-book-international-flights-using-the-gowild-pass).
+
+The `/admin` schedule keeps saved-wish work first, then rotates home-origin
+routes, routes returning to a preferred airport, recently provider-observed
+routes and general historical candidates. GoWild outbound observations enqueue
+the configured 1/2-night reverse-route checks. Return searches use the normal
+mixed-fare provider path, so returned GoWild, Discount Den and Standard results
+remain separately classified. A mixed GoWild/paid trip is a pair of separately
+priced legs; Frontier says those fare types cannot be combined on one
+reservation.
+
+Budget controls are separate: checks per run, provider request units per day,
+scanner request units per minute and request units reserved for interactive
+searches. Each Frontier itinerary lookup reserves two request units. The
+worker uses the same Redis minute bucket as the API and stops when either its
+smaller scanner ceiling or the operator's shared provider ceiling is reached.
+The 12-hour worker cadence and single-request concurrency are unchanged. The
+defaults are six checks/run, 12 provider request units per scan, 12 units
+per day, two scanner units per minute and six units/minute reserved for
+interactive calls. Scheduled wish searches share the daily and per-scan unit
+limits and are attempted before discovery checks; rotating the first selected
+wish across cycles avoids one broad query starving other wishes. Administrators
+can tune each value without rebuilding containers.
+
+The admin scanner panel reports today's checks, successful observations,
+GoWild fare observations, failed/partial checks, daily request-unit use,
+30-day active route coverage, cache-hit ratio and the most recent priority-route
+check. The worker's next scan time remains visible. These figures describe
+observations and checks, not a guarantee that unscanned routes lack flights.
+
+BTS candidate priority uses the most recently reported T-100 month and
+provider-observed route frequency. The stored BTS catalog currently retains a
+route's latest reporting month, not its full month-by-month departures series;
+therefore it can down-rank older evidence but cannot reliably identify seasonal
+patterns from BTS frequency yet. No seasonal route is marked unavailable.
+
 ## Administration and external integrations
 
 The administrator console is at `https://farewander.net/admin` and accepts a
@@ -289,25 +333,12 @@ the last successful catalog and expose only a sanitized error type. Manual
 operator-supplied `AAA-BBB` candidate imports remain available and are kept
 separate from BTS candidates and provider observations.
 
-The scheduler is configurable in `/admin`: baseline interval 12 hours, date
-horizon (default 14 days), party size (default 2), up to six route/date checks
-per run, source refresh interval, and up to eight priority origins. Directional
-rows are independently scheduled. A rotating route cursor plus a separate date
-cursor prevents tail wrapping from repeating the first routes; the current
-cursor, scan tasks and observations persist in PostgreSQL across worker
-restarts. Identical searches continue to use the shared cache and existing
-provider request limits. Outcomes remain `cached`, `observed`, complete
-`empty`, `partial`, or `provider unavailable`; access denial and provider errors
-are not empty inventory.
-
-The dashboard estimates a nominal full route/date cycle as
-`ceil(candidate directions × configured date horizon / route checks per run) ×
-scan interval`. This is a planning estimate; actual scans use a rolling date
-window and shared-cache hits can reduce upstream requests. It also reports the
-priority-origin cycle separately. A full national cycle can be long at the
-conservative six-check-per-12-hour budget, so Anywhere searches can still run
-on demand and the most relevant origins are scanned first. Never interpret an
-unscanned route as unavailable.
+The scanner persists its priority tiers, route cursor, daily budget use, scan
+tasks and observations in PostgreSQL. Coverage estimates use the active
+request-unit budget and are planning estimates. Anywhere searches remain
+on-demand; never interpret an unscanned route as unavailable. Outcomes remain
+`cached`, `observed`, complete `empty`, `partial`, or `provider unavailable`;
+access denial and provider errors are not empty inventory.
 
 ### Discord setup
 

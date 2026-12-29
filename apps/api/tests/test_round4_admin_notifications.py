@@ -6,7 +6,7 @@ from sqlalchemy import select
 from farewander.delivery import drain_deliveries
 from farewander.provider_pool import Observation
 from farewander.storage import (AdminAudit, DeliveryJob, ObservedRoute, ProviderConfig,
-                                PushSubscription, RuntimeSetting, ScanRun, ScanTask, User)
+                                PushSubscription, RuntimeSetting, ScanRun, ScanTask, User, Wish)
 from farewander.worker import run_once
 
 
@@ -170,13 +170,13 @@ def test_operator_discovery_queue_runs_without_users_and_rotates_candidates(clie
         destinations = set(db.scalars(select(ScanTask.destination)).all())
         assert len(destinations) == 4
         assert first_tasks < destinations
-        assert len({query.start_date for query in pool.calls}) == 2
+    assert {query.start_date for query in pool.calls} == {datetime(2026, 12, 29).date(), datetime(2026, 12, 30).date()}
     assert first["scanned"] == second["scanned"] == 0
     assert first["discovery_scanned"] == second["discovery_scanned"] == 2
     assert len(pool.calls) == 4
 
 
-def test_candidate_discovery_covers_every_route_across_all_14_dates_without_starvation(client):
+def test_candidate_discovery_prioritizes_tomorrow_and_rotates_routes_without_starvation(client):
     from datetime import timedelta
     from types import SimpleNamespace
 
@@ -220,12 +220,67 @@ def test_candidate_discovery_covers_every_route_across_all_14_dates_without_star
 
     start = datetime(2026, 12, 29, tzinfo=UTC)
     for cycle in range(42):
-        run_once(client.app.state.sessions, now=start, pool=pool)
+        run_once(client.app.state.sessions, now=start + timedelta(hours=12 * cycle), pool=pool)
     route_dates = {(query.origins[0], query.destinations[0], query.start_date) for query in pool.calls}
-    assert len(route_dates) == len(destinations) * 14
-    assert {day for _, _, day in route_dates} == {start.date() + timedelta(days=i) for i in range(1, 15)}
-    assert all(sum(1 for o, d, _ in route_dates if o == origin and d == destination) == 14
+    assert {d for _, d, _ in route_dates} == set(destinations)
+    assert len(route_dates) >= len(destinations)
+    assert all(any(o == origin and d == destination for o, d, _ in route_dates)
                for destination in destinations)
+    assert all(day <= datetime(2026, 12, 29).date() + timedelta(days=52)
+               for _, _, day in route_dates)
+
+
+def test_scheduled_wishes_consume_per_run_and_daily_units_before_general_discovery(client):
+    from types import SimpleNamespace
+
+    class Adapter:
+        name = "mock_wish_provider"
+        def plan(self, query): return [(origin, destination, query.start_date)
+                                       for origin in query.origins for destination in query.destinations]
+        def request_budget(self, query): return 2
+        def search(self, query): raise AssertionError("Pool mock owns observations")
+
+    class Pool:
+        demo = False
+        def __init__(self):
+            self.calls = []
+            self.sources = [SimpleNamespace(adapter=Adapter(), capabilities=SimpleNamespace(demo=False),
+                requests=0, access_blocked=False, retry_at=0, last_failure_code=None)]
+        def _blocked(self, source): return False
+        def observe(self, query, *, demo):
+            self.calls.append(query)
+            self.sources[0].requests += 1
+            stamp = datetime.now(UTC).isoformat()
+            return [Observation("mock_wish_provider", stamp, stamp, [], False, False)], []
+
+    pool = Pool()
+    now = datetime(2026, 12, 30, tzinfo=UTC)
+    with client.app.state.sessions() as db:
+        user = User(id="budget-wish-user", username="budget-wish-user", password="unused-test-hash")
+        db.add(user)
+        for index in range(2):
+            db.add(Wish(id=f"budget-wish-{index}", user_id=user.id, created_at=now.isoformat(), payload={
+                "name": f"Wish {index}",
+                "search": {"origins": ["DFW"], "destinations": ["LAS" if index == 0 else "MCO"],
+                           "start_date": "2027-01-01", "end_date": "2027-01-01",
+                           "trip_type": "one_way", "party": 2, "fare_mode": "mixed"},
+                "alerts": {"enabled": True},
+            }))
+        db.add(RuntimeSetting(key="schedule", value={"interval_seconds": 43200,
+            "max_wishes_per_run": 30, "history_days": 30, "audit_days": 90,
+            "discovery_enabled": True, "discovery_budget_per_run": 6,
+            "discovery_request_units_per_run": 2, "discovery_daily_budget": 2},
+            updated_at=now.isoformat()))
+        db.commit()
+
+    result = run_once(client.app.state.sessions, now=now, pool=pool)
+    assert result["scanned"] == 2
+    assert result["discovery_scanned"] == 0
+    assert len(pool.calls) == 1
+    with client.app.state.sessions() as db:
+        usage = db.get(RuntimeSetting, "discovery_usage").value
+        assert usage["request_units"] == 2
+        assert db.scalar(select(ScanTask).where(ScanTask.last_failure_code == "budget_exhausted"))
 
 
 def test_email_delivery_is_opt_in_deduplicated_and_testable_without_network(client, monkeypatch, tmp_path):

@@ -765,8 +765,15 @@ def create_app(database_url=None):
         schedule_data = {"interval_seconds": 43200, "max_wishes_per_run": 30,
                          "history_days": 30, "audit_days": 90, "discovery_enabled": False,
                          "discovery_catalog_auto_update": False,
-                         "discovery_budget_per_run": 0, "discovery_origins": [],
-                         "discovery_catalog_refresh_days": 30, "discovery_horizon_days": 14,
+                         "discovery_budget_per_run": 0, "discovery_daily_budget": 12,
+                         "discovery_request_units_per_run": 12,
+                         "discovery_requests_per_minute": 2,
+                         "discovery_interactive_reserve_per_minute": 6,
+                         "discovery_early_booking_days": 30,
+                         "discovery_early_every_runs": 4,
+                         "discovery_max_stops": 1,
+                         "discovery_return_nights": [1, 2], "discovery_origins": [],
+                         "discovery_catalog_refresh_days": 30,
                          "discovery_party": 2,
                          **(schedule_row.value if schedule_row else {})}
         flag_row = db.get(RuntimeSetting, "flags")
@@ -807,17 +814,58 @@ def create_app(database_url=None):
             ObservedRoute.enabled.is_(True), ObservedRoute.route_kind == "provider_observed"))
         route_refresh_row = db.get(RuntimeSetting, "route_catalog_refresh")
         candidate_budget = int(schedule_data.get("discovery_budget_per_run", 0))
-        discovery_horizon = int(schedule_data.get("discovery_horizon_days", 14))
         priority_origins = schedule_data.get("discovery_origins", [])
         priority_routes = (db.scalar(select(func.count(ObservedRoute.id)).where(
-            ObservedRoute.enabled.is_(True), ObservedRoute.route_kind == "candidate",
-            ObservedRoute.origin.in_(priority_origins))) or 0) if priority_origins else 0
+            ObservedRoute.enabled.is_(True),
+            ObservedRoute.route_kind.in_(("candidate", "provider_observed")),
+            (ObservedRoute.origin.in_(priority_origins) | ObservedRoute.destination.in_(priority_origins)))) or 0) if priority_origins else 0
+        scannable_routes = (db.scalar(select(func.count(ObservedRoute.id)).where(
+            ObservedRoute.enabled.is_(True),
+            ObservedRoute.route_kind.in_(("candidate", "provider_observed")))) or 0)
         interval_hours = int(schedule_data.get("interval_seconds", 43200)) / 3600
-        cycle_hours = (int((counts["candidate_routes"] * discovery_horizon + candidate_budget - 1) / candidate_budget)
-                       * interval_hours
-                       if candidate_budget else None)
-        priority_cycle_hours = (int((priority_routes * discovery_horizon + candidate_budget - 1) / candidate_budget)
-                                * interval_hours if candidate_budget and priority_routes else None)
+        unit_limit = min(int(schedule_data.get("discovery_daily_budget", 12)),
+                         int(schedule_data.get("discovery_request_units_per_run", 12)))
+        daily_checks = min(unit_limit // 2, int(candidate_budget * 24 / max(1, interval_hours)))
+        cycle_hours = (int((scannable_routes + daily_checks - 1) / daily_checks) * 24
+                       if daily_checks else None)
+        priority_cycle_hours = (int((priority_routes + daily_checks - 1) / daily_checks) * 24
+                                if daily_checks and priority_routes else None)
+        today = datetime.now(UTC).date().isoformat()
+        checked_today = db.scalar(select(func.count(ScanTask.id)).where(
+            ScanTask.last_checked_at >= today)) or 0
+        successful_today = db.scalar(select(func.count(ScanTask.id)).where(
+            ScanTask.last_checked_at >= today,
+            ScanTask.state.in_(("observed", "cached", "empty")))) or 0
+        partial_failed_today = db.scalar(select(func.count(ScanTask.id)).where(
+            ScanTask.last_checked_at >= today,
+            ScanTask.state.in_(("checked_partial", "provider_unavailable")))) or 0
+        gowild_today = db.scalar(select(func.count(FareObservation.id)).where(
+            FareObservation.demo.is_(False), FareObservation.available.is_(True),
+            FareObservation.fare_mode == "pass", FareObservation.checked_at >= today)) or 0
+        cache_hits_today = db.scalar(select(func.count(ScanTask.id)).where(
+            ScanTask.last_checked_at >= today, ScanTask.state == "cached")) or 0
+        known_route_keys = set(db.execute(select(ObservedRoute.origin, ObservedRoute.destination).where(
+            ObservedRoute.enabled.is_(True),
+            ObservedRoute.route_kind.in_(("candidate", "provider_observed")))).all())
+        checked_route_keys = set(db.execute(select(ScanTask.origin, ScanTask.destination).where(
+            ScanTask.last_checked_at >= (datetime.now(UTC) - timedelta(days=30)).isoformat())).all())
+        coverage_pct = (round(100 * len(checked_route_keys & known_route_keys) / scannable_routes, 1)
+                        if scannable_routes else 0.0)
+        priority_freshness = (db.scalar(select(func.max(ScanTask.last_checked_at)).where(
+            ScanTask.origin.in_(priority_origins) | ScanTask.destination.in_(priority_origins)))
+                              if priority_origins else None)
+        usage_row = db.get(RuntimeSetting, "discovery_usage")
+        usage_data = usage_row.value if usage_row and usage_row.value.get("date") == today else {}
+        scanner_metrics = {
+            "checks_today": checked_today, "successful_observations_today": successful_today,
+            "gowild_opportunities_today": gowild_today,
+            "active_route_coverage_30d_percent": coverage_pct,
+            "cache_efficiency_today_percent": round(100 * cache_hits_today / max(1, checked_today), 1),
+            "priority_route_last_checked_at": priority_freshness,
+            "failed_or_partial_today": partial_failed_today,
+            "request_units_today": int(usage_data.get("request_units", 0)),
+            "daily_request_unit_budget": int(schedule_data.get("discovery_daily_budget", 12)),
+        }
         try:
             if engine.dialect.name == "postgresql":
                 counts["database_bytes"] = db.scalar(select(func.pg_database_size(func.current_database())))
@@ -862,9 +910,10 @@ def create_app(database_url=None):
             "provider_candidates": [{"kind": k, "capabilities": sorted(v)} for k, v in
                                     sorted(PROVIDER_CAPABILITIES.items())],
             "schedule": schedule_data,
+            "scanner": scanner_metrics,
             "route_catalog_status": ({**route_refresh_row.value,
                                       "priority_route_count": priority_routes,
-                                      "horizon_days": discovery_horizon,
+                                      "scannable_route_count": scannable_routes,
                                       "estimated_priority_cycle_hours": priority_cycle_hours,
                                       "estimated_full_cycle_hours": cycle_hours}
                                      if route_refresh_row else {
@@ -873,7 +922,7 @@ def create_app(database_url=None):
                                          "route_kind": "historical_candidate",
                                          "route_count": counts["candidate_routes"],
                                          "priority_route_count": priority_routes,
-                                         "horizon_days": discovery_horizon,
+                                         "scannable_route_count": scannable_routes,
                                          "estimated_priority_cycle_hours": priority_cycle_hours,
                                          "estimated_full_cycle_hours": cycle_hours}),
             "application_settings": app_settings,
@@ -894,7 +943,7 @@ def create_app(database_url=None):
                                                "next_scan_at": worker.next_scan_at},
             "scan_tasks": [{"id": task.id, "source": task.source, "origin": task.origin,
                             "destination": task.destination, "travel_date": task.travel_date,
-                            "party": task.party, "state": task.state,
+                            "party": task.party, "priority_tier": task.priority_tier, "state": task.state,
                             "last_checked_at": task.last_checked_at, "updated_at": task.updated_at,
                             "last_failure_code": task.last_failure_code,
                             "provider_diagnostic": task.provider_diagnostic}

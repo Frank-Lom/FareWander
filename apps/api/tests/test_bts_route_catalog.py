@@ -3,10 +3,12 @@ import io
 import zipfile
 from datetime import UTC, datetime
 
+from sqlalchemy import select
+
 from farewander.bts_route_catalog import import_bts_candidates, parse_bts_archive
 from farewander.route_catalog import route_id
 from farewander.storage import ObservedRoute, RuntimeSetting, ScanTask
-from farewander.worker import scan_route_candidates
+from farewander.worker import route_departure_date, route_priority, scan_route_candidates
 
 
 def archive(rows):
@@ -72,6 +74,73 @@ def test_admin_schedule_exposes_catalog_update_interval_and_route_cycle_estimate
         "interval_seconds": 43200, "max_wishes_per_run": 30, "history_days": 30,
         "audit_days": 90, "discovery_catalog_refresh_days": 1,
     }).status_code == 422
+
+
+def test_booking_window_dates_use_origin_local_day_and_separate_early_booking():
+    from types import SimpleNamespace
+    now = datetime(2026, 12, 30, 2, tzinfo=UTC)  # Dec 29 evening in DFW.
+    domestic = SimpleNamespace(origin="DFW", destination="LAS")
+    international = SimpleNamespace(origin="DFW", destination="CUN")
+    assert route_departure_date(domestic, now).isoformat() == "2026-12-30"
+    assert route_departure_date(international, now).isoformat() == "2027-01-08"
+    assert route_departure_date(domestic, now, early_days=30).isoformat() == "2027-01-28"
+
+
+def test_route_priority_uses_home_tier_observation_frequency_and_bts_recency():
+    from types import SimpleNamespace
+    now = datetime(2026, 12, 30, tzinfo=UTC)
+    home = SimpleNamespace(origin="DFW", destination="LAS", route_kind="candidate", source="BTS T-100 historical through 2026-09", observations=0, last_seen="2026-12-01", id="home")
+    recent = SimpleNamespace(origin="LAS", destination="DFW", route_kind="provider_observed", source="frontier_http", observations=8, last_seen="2026-12-29", id="recent")
+    stale = SimpleNamespace(origin="MCO", destination="DEN", route_kind="candidate", source="BTS T-100 historical through 2024-02", observations=0, last_seen="2024-02-01", id="stale")
+    assert route_priority(home, {"DFW"}, now)[0] < route_priority(recent, {"DFW"}, now)[0]
+    assert route_priority(stale, set(), now)[1] > route_priority(home, set(), now)[1]
+
+
+def test_scanner_persists_daily_request_units_and_stops_at_budget(client):
+    from types import SimpleNamespace
+    from farewander.provider_pool import Observation
+    from farewander.worker import run_once
+
+    class Adapter:
+        name = "mock_budget_provider"
+        def search(self, query):
+            return []
+        def request_budget(self, query):
+            return 2
+
+    class Pool:
+        demo = False
+        def __init__(self):
+            self.calls = []
+            self.sources = [SimpleNamespace(adapter=Adapter(), capabilities=SimpleNamespace(demo=False),
+                requests=0, access_blocked=False, retry_at=0, last_failure_code=None)]
+        def _blocked(self, source): return False
+        def observe(self, query, *, demo):
+            self.calls.append(query)
+            self.sources[0].requests += 1
+            stamp = datetime.now(UTC).isoformat()
+            return [Observation("mock_budget_provider", stamp, stamp, [], False, False)], []
+
+    pool = Pool()
+    now = datetime(2026, 12, 30, tzinfo=UTC)
+    with client.app.state.sessions() as db:
+        for destination in ("LAS", "MCO", "DEN"):
+            db.add(ObservedRoute(id=f"budget-{destination}", source="operator_supplied",
+                route_kind="candidate", origin="DFW", destination=destination,
+                first_seen=now.isoformat(), last_seen=now.isoformat(), observations=0, enabled=True))
+        db.add(RuntimeSetting(key="schedule", value={"discovery_enabled": True,
+            "discovery_budget_per_run": 3, "discovery_daily_budget": 2,
+            "discovery_requests_per_minute": 2, "discovery_interactive_reserve_per_minute": 6,
+            "discovery_origins": ["DFW"]}, updated_at=now.isoformat()))
+        db.commit()
+    result = run_once(client.app.state.sessions, now=now, pool=pool)
+    assert result["discovery_scanned"] == 1
+    assert len(pool.calls) == 1
+    with client.app.state.sessions() as db:
+        usage = db.get(RuntimeSetting, "discovery_usage").value
+        assert usage == {"date": now.date().isoformat(), "request_units": 2,
+                         "last_request_at": now.isoformat()}
+        assert db.scalar(select(ScanTask).where(ScanTask.state == "queued")) is not None
 
 
 def test_scan_failure_persists_only_sanitized_provider_diagnostics(client):

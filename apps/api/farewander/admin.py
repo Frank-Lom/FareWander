@@ -89,10 +89,25 @@ class ScheduleUpdate(BaseModel):
     discovery_enabled: bool = False
     discovery_catalog_auto_update: bool = False
     discovery_budget_per_run: int = Field(default=0, ge=0, le=6)
+    discovery_request_units_per_run: int = Field(default=12, ge=0, le=120)
+    discovery_daily_budget: int = Field(default=12, ge=0, le=120)
+    discovery_requests_per_minute: int = Field(default=2, ge=0, le=12)
+    discovery_interactive_reserve_per_minute: int = Field(default=6, ge=1, le=60)
     discovery_origins: list[str] = Field(default_factory=list, max_length=8)
     discovery_catalog_refresh_days: int = Field(default=30, ge=14, le=90)
-    discovery_horizon_days: int = Field(default=14, ge=1, le=60)
     discovery_party: int = Field(default=2, ge=1, le=9)
+    discovery_early_booking_days: int = Field(default=30, ge=0, le=180)
+    discovery_early_every_runs: int = Field(default=4, ge=1, le=30)
+    discovery_max_stops: int = Field(default=1, ge=0, le=2)
+    discovery_return_nights: list[int] = Field(default_factory=lambda: [1, 2], min_length=1, max_length=3)
+
+    @field_validator("discovery_return_nights")
+    @classmethod
+    def valid_return_nights(cls, values):
+        normalized = sorted(set(values))
+        if any(value < 1 or value > 14 for value in normalized):
+            raise ValueError("Return stay nights must be between 1 and 14")
+        return normalized
 
     @field_validator("discovery_origins")
     @classmethod

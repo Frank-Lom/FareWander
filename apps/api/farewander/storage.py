@@ -200,6 +200,7 @@ class ScanTask(Base):
     destination: Mapped[str] = mapped_column(String(3), index=True)
     travel_date: Mapped[str] = mapped_column(String(10), index=True)
     party: Mapped[int] = mapped_column(Integer)
+    priority_tier: Mapped[str] = mapped_column(String(16), default="general", server_default="general")
     state: Mapped[str] = mapped_column(String(32), index=True)
     last_checked_at: Mapped[str | None] = mapped_column(String(40))
     updated_at: Mapped[str] = mapped_column(String(40), index=True)

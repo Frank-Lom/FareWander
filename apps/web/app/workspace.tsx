@@ -99,6 +99,7 @@ function ResultCard({ trip, oneWay, onSave, onPaidReturn }: {
       {!oneWay && <p className={`return-state ${trip.inbound ? '' : 'warning'}`}>
         {trip.inbound?.fare_mode === 'paid' ? `${trip.demo ? 'Demo' : 'Observed'} paid return · separate fare` : statusText[trip.return_status]}
       </p>}
+      {trip.outbound.fare_mode === 'pass' && trip.inbound && trip.inbound.fare_mode !== 'pass' && <p className="return-state warning">Frontier says GoWild cannot be combined with Standard or Discount Den on one reservation. Price these legs separately and confirm current terms before booking.</p>}
       {trip.outbound.fare_mode === 'pass' && <p className="booking-window"><b>GoWild timing guide</b> · {windowCountdown(first.departure, first.origin, destination)}. This observation does not verify membership, final fees or bookability.</p>}
       {trip.alternate_return && <p className="return-state warning">
         Return departs from {returnAirport}. Allow at least 3 hours for the transfer from {destination}.

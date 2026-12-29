@@ -1,45 +1,28 @@
-# Round 8 checkpoint
+# Scanner optimization checkpoint
 
-Updated 2026-12-29. GitHub remains the code source of truth. Production rollout is on `65546c2c7acf367a80b77e683b62bbcb074801d3`.
+Updated 2026-12-30. GitHub is the code source of truth. This checkpoint records the scanner optimization work continuing the existing Round 8 implementation.
 
-## Implemented in the current working tree
+## Implemented in this working tree
 
-- Added an incomplete route catalog populated only by Frontier provider observations; it drives origin-to-anywhere search and can be hidden from search by an administrator.
-- Added bounded, deduplicated route/date/party scan-task records around the existing provider planner and cache. Provider failures and partial coverage remain distinct from complete empty inventory.
-- Scheduled wish scans keep the existing 12-hour default and now order upcoming departure dates ahead of past dates within the existing rotation and request limits.
-- Added persisted next scheduled scan time to worker health/admin data.
-- Account preferences now begin without a global home airport and include party size and pass ownership. DFW is presented as an owner-selected preference.
-- Added same-day, weekend, and 1–2 night search presets; arrival-time bounds; and longest-stay sorting.
-- Updated owner dashboard provider state, observed route coverage, and selected route/date task visibility.
+- Replaced broad rolling-date discovery with origin-local booking-window targets: domestic tomorrow and international ten days out. Early-booking checks are a separate configurable low-frequency tier.
+- Persisted `ScanTask.priority_tier`: wish, home-origin, home-return, recently provider-observed, general candidate and early booking. Saved wish tasks remain first; discovery rotates within tiers and candidate routes.
+- GoWild observations enqueue configured 1/2-night reverse-route checks. Return searches use the existing mixed-fare provider path and preserve party size and fare classification.
+- Added independent admin settings for per-run checks, daily provider request units, scanner request units per minute, interactive reserved capacity, early-booking cadence and return stays.
+- Daily usage is stored in PostgreSQL. Worker scanner rate limits share the existing Redis provider budget and access denial/cooldown state.
+- Added admin scanner metrics for today's checks, successful observations, GoWild fare observations, 30-day route coverage, cache efficiency, priority freshness, failed/partial results and daily units.
+- BTS latest-reporting month and provider-observed route frequency contribute to route order. Current catalog does not retain BTS month-by-month frequency, so seasonal patterns cannot be reliably scored yet.
+- Added a user-facing reminder that a GoWild leg and paid Frontier return are separate reservations under Frontier's current terms.
 
-## Round 8 acceptance follow-up in progress
+## Validation still required
 
-- Added migration `0008` to keep operator-supplied candidate routes distinct from provider-observed routes. Candidate records are never labeled fresh provider data; imports are admin-token protected and capped at 3,000 airport pairs per batch.
-- Added an optional background candidate scanner. It is off by default, has a zero default per-run budget (maximum six), accepts selected priority origins, rotates route and upcoming date cursors, honors the provider pool's shared cache/request budget and persistent access-denial state, and saves task/history state in PostgreSQL. A focused mocked test covers operation with no users or wishes and rotation beyond the first batch.
-- The dashboard now exposes separate candidate/provider-observed counts, candidate import, discovery enablement, per-run budget and priority origins. Public registration remains user-only; first registration does not receive an administrator role.
-- Added a same-origin API test confirming the configured apex `Origin` is accepted. This is an application-level check only, not a successful external browser/Cloudflare search.
-- Updated CI's restored database migration assertion to `0008`.
+- Run focused timezone/booking-window, per-day budget, task-rotation, mixed-fare matcher, Discord outbox, provider normalization and full API tests.
+- Run Ruff, web typecheck/build/Playwright, Compose validation and GitHub Actions.
+- Review production settings and worker health without changing TLS, firewall, DNS or container topology. Apply the additive migration, deploy only after CI passes, and verify no budget or restart regression.
+- Record production resource usage before and after deployment and remove only disposable artifacts.
 
-## 403 finding and remaining acceptance limits
+## Operational safeguards
 
-- The retained failed request was an anonymous scripted POST without an `Origin` header. FareWander allows a missing origin; a present origin must exactly match production `PUBLIC_ORIGIN`, confirmed as `https://farewander.net`. `/api/search` is not protected by login CSRF.
-- Nginx access logs and application logs contain no matching 403; no Frontier call was recorded. The rejection occurred upstream of the origin, but exact attribution between Cloudflare and another edge rule is unknown because the failed response/Ray ID was not retained. No access-control setting was changed and no retry was made.
-- No permitted route-candidate dataset is installed in production yet. Candidate nationwide coverage requires operator-supplied schedule data or route pairs. Scanning remains disabled and budget zero until the owner imports data and explicitly enables it.
-- End-to-end acceptance for DFW-to-Anywhere, DFW–LAS round trip, mixed GoWild/paid return, notifications, and two-adult production pricing remains blocked until the normal website search path is confirmed and a permitted nationwide candidate list is supplied. Existing pipeline behavior has offline tests only; no new production flight request was issued.
-- Discord configuration remains disabled. The secure setup and an explicit warning that test sends a real message are documented in `PRODUCTION.md`.
-
-## Validation and deployment
-
-- API: 78 passed, 1 skipped; Ruff passed. A subsequent focused run passed 11 tests, 1 skipped.
-- Alembic upgrade/schema check passed in GitHub Actions; production revision is `0008`.
-- GitHub Actions runs 52434418764 and 52435362268 passed API, web build/typecheck/audit, Playwright and Compose checks.
-- Production API/web/worker are healthy. PostgreSQL and Redis were not restarted. Local Origin CA TLS and public IPv4/IPv6 readiness passed. Port 80 remains unbound; port 443 remains restricted by the existing Cloudflare IPv4/IPv6 sets.
-- Worker health persists a next check 12 hours after its last successful scan. It currently has no active wishes.
-- At the final snapshot, available RAM was 683 MiB and disk free space was 13 GiB. Containers: web 53 MiB, API 84 MiB, worker 69 MiB, Redis 8 MiB, PostgreSQL 35 MiB.
-- Removed an exited project migration container and unreferenced FareWander images. Targeted image and older-than-one-week builder cache cleanup reclaimed 0 bytes because layers remained shared/referenced. Disposable migration test database was removed.
-- Latest deployment: available memory was 649 MiB before and 648 MiB after; disk free stayed at 13 GiB. Container memory after rollout: web 54 MiB, API 90 MiB, worker 68 MiB, Redis 10 MiB, PostgreSQL 48 MiB. GitHub Actions run `52442572660` passed all API, web/Playwright and Compose jobs. Provider made zero requests; no production fare search or notification was sent.
-
-## Remaining blocker and next action
-
-- Owner action: perform one ordinary website search. If it returns 403, inspect Cloudflare Security Events using its timestamp and Ray ID, and adjust only the matching rule if warranted. Also supply/import a permitted route candidate list before enabling discovery. No access controls were changed.
-- Production discovery and Discord remain disabled; no real-channel test notification was sent.
+- Standard GoWild windows follow Frontier's [official booking-window guidance](https://faq.flyfrontier.com/help/can-i-book-flights-in-advance). Candidate schedules are not current flight confirmation; provider errors and partial searches are not empty inventory.
+- Default settings remain a 12-hour worker cadence, six discovery checks/run, 12 scheduled request units/scan and per day, two scanner units/minute, six units/minute reserved for interactive use, single request concurrency, one- and two-night stay probes and early-booking probes every fourth run.
+- The Frontier itinerary lookup reserves two units. These defaults cap background work around six uncached checks/day. Cache hits do not spend upstream units.
+- Do not bypass rate limits or access denials. Do not enable a live test or deliver real Discord messages without an explicit user action.
