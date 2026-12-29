@@ -6,6 +6,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .airport_catalog import AIRPORT_CATALOG
+
 
 class Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -32,6 +34,9 @@ AIRPORTS = [
         ("MCO", "Orlando", "America/New_York"),
     ]
 ]
+_known_airports = {airport.code for airport in AIRPORTS}
+AIRPORTS.extend(Airport(code=code, city=city, timezone=timezone)
+                for code, city, timezone in AIRPORT_CATALOG if code not in _known_airports)
 ZONES = {a.code: a.timezone for a in AIRPORTS}
 REGIONAL_AIRPORTS = (frozenset({"JFK", "LGA", "EWR"}), frozenset({"SRQ", "TPA"}))
 

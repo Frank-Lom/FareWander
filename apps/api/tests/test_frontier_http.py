@@ -10,7 +10,7 @@ import pytest
 
 from farewander.frontier_http import (FrontierHTTPAdapter, FrontierRedirectHandler,
                                       normalize_flights, parse_flightdata)
-from farewander.models import Search
+from farewander.models import Search, ZONES
 from farewander.providers import ProviderFailure
 from farewander.cache import SearchCache
 from farewander.provider_pool import Capabilities, ProviderPool, Source
@@ -215,6 +215,15 @@ def test_http_adapter_parses_frontier_formatted_local_times_when_iso_fields_are_
     quotes = normalize_flights([row], "DFW", "LAS", 2, datetime.now(UTC))
     assert quotes[0].segments[0].departure == datetime(2026, 12, 29, 14, tzinfo=UTC)
     assert quotes[0].segments[0].arrival == datetime(2026, 12, 29, 16, tzinfo=UTC)
+
+
+def test_http_adapter_normalizes_nationwide_candidate_airport_timezones():
+    assert ZONES["SEA"] == "America/Los_Angeles"
+    quotes = normalize_flights([flight(destination="SEA", day="2026-12-30")], "DFW", "SEA", 2,
+                               datetime.now(UTC), travel_date=date(2026, 12, 30))
+    assert quotes
+    assert quotes[0].segments[-1].destination == "SEA"
+    assert quotes[0].segments[-1].arrival == datetime(2026, 12, 30, 19, 45, tzinfo=UTC)
 
 
 def test_sanitized_live_response_normalizes_real_frontier_schema_into_search_calendar_and_matcher():

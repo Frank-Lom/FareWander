@@ -272,6 +272,15 @@ monthly segments and is delayed; it does not contain dates/times for future
 flights. International records are included when the BTS table has a U.S.
 endpoint. Foreign-to-foreign flights are outside that source's coverage.
 
+Frontier timestamp normalization also requires an IANA timezone for every
+airport code. The compact checked-in catalog in
+`apps/api/farewander/airport_catalog.py` covers current BTS candidate endpoints
+using `airportsdata` (MIT, pinned snapshot commit
+`2ebe87f9f98f76f6edb084ea51283b85f1b5fe0f`). It supplies airport display names
+and daylight-saving-aware zones, not route or schedule evidence. If a future
+BTS refresh introduces an airport absent from this snapshot, the provider
+reports a schema failure rather than guessing a timezone.
+
 The API/worker use a bounded standard-library downloader (20 MiB archive cap,
 80 MiB expanded CSV cap, schema checks and request timeouts). Automatic catalog
 refresh is operator-controlled in `/admin`, defaults to 30 days when enabled,
@@ -353,21 +362,41 @@ restricted to the Cloudflare IPv4/IPv6 sets. `www` and HTTP redirects retained
 the tested path and query. The authenticated owner dashboard returned
 `Cache-Control: no-store`.
 
-At deployment check time the persistent route catalog had one provider-observed
-route and zero operator candidates; there were zero users and no scheduled
-candidate scan configuration. The effective schedule remains the 12-hour
-default with discovery disabled and budget zero. The live provider was healthy,
-but made zero requests during this check. No real flight search or notification
-was sent. An operator-supplied route list and a successful normal browser search
-are still required before the requested Round 8 trip scenarios can be accepted.
+The 2026-12-29 route-catalog refresh imported 1,138 directional historical
+candidates through 2026-09, covering 119 airport codes including international
+markets with a U.S. endpoint. The catalog retains two provider-observed routes
+separately. The active schedule is 12 hours, with six route/date checks per run,
+a 14-day horizon and party size two; priority origins are DFW, LAS, DTW, SRQ,
+MCO, JFK, LGA and EWR. Dashboard estimates are 247 days for the current
+priority-origin batch and 1,328 days for the full catalog under the nominal
+budget. Rotation advances route and date cursors independently, so coverage
+does not remain on the first routes.
 
-Available memory was 649 MiB before and 648 MiB after rollout; root disk free
-space remained 13 GiB. After rollout, container memory was web 54 MiB, API 90
-MiB, worker 68 MiB, Redis 10 MiB and PostgreSQL 48 MiB. No temporary build or
-research artifact remained in the repository.
+The first production scan after enabling discovery reached the Frontier HTTP
+provider and received HTTP 200 for DFW-SEA on 2026-12-30. FareWander rejected
+that response because SEA was absent from the previous small airport timezone
+list (`response_schema_failure`, missing `leg.arrivalStation.timezone`). The
+scan did not record empty inventory or fare observations. This exposed the
+need for nationwide airport metadata. The pinned airport catalog and an offline
+normalization regression test now cover SEA and the current route-candidate
+airport set; this parser correction is pending its own CI and rollout.
 
-Email, browser push and Discord integrations remain disabled unless explicitly
-approved. Their protected files belong under
+The production scan worker restarted with the deployment and completed a
+scheduled pass without a worker crash after migration 0011. The migration
+stores provider failure codes and sanitized diagnostics; the earlier internal
+varchar(16) failure is no longer reproducible. Discord delivery is system
+enabled, the encryption key remains root-managed outside Git, and there are no
+user webhooks or pending deliveries; no channel messages were sent. Owner
+password credentials were not changed.
+
+Available memory after the deployment was 598 MiB and root disk free space was
+13 GiB. The last recorded per-container memory before this deployment was web
+54 MiB, API 90 MiB, worker 68 MiB, Redis 10 MiB and PostgreSQL 48 MiB. No
+temporary build or research artifact is retained in the repository.
+
+Discord system-wide delivery is enabled, but each user's webhook and watch
+remain opt-in; no real channel was contacted during acceptance. Email and
+browser push remain disabled. Protected integration files belong under
 `/etc/farewander/integration-secrets` with directory mode `0750` and
 root:10001 ownership, and file mode `0440` with the same ownership. The
 directory is mounted read-only only when the operator chooses
