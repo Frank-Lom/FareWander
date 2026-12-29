@@ -201,7 +201,12 @@ def main():
             with sessions() as db:
                 settings = db.get(RuntimeSetting, "schedule")
                 interval = int((settings.value if settings else {}).get("interval_seconds", 43200))
-            next_scan = time.monotonic() + min(86400, max(300, interval))
+                interval = min(86400, max(300, interval))
+                next_scan = time.monotonic() + interval
+                worker = db.get(WorkerState, "main", with_for_update=True)
+                if worker:
+                    worker.next_scan_at = (datetime.now(UTC) + timedelta(seconds=interval)).isoformat()
+                    db.commit()
         except Exception as exc:
             if requested_id:
                 try:
