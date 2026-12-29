@@ -5,7 +5,8 @@ from datetime import UTC, datetime
 
 from farewander.bts_route_catalog import import_bts_candidates, parse_bts_archive
 from farewander.route_catalog import route_id
-from farewander.storage import ObservedRoute, RuntimeSetting
+from farewander.storage import ObservedRoute, RuntimeSetting, ScanTask
+from farewander.worker import scan_route_candidates
 
 
 def archive(rows):
@@ -71,3 +72,35 @@ def test_admin_schedule_exposes_catalog_update_interval_and_route_cycle_estimate
         "interval_seconds": 43200, "max_wishes_per_run": 30, "history_days": 30,
         "audit_days": 90, "discovery_catalog_refresh_days": 1,
     }).status_code == 422
+
+
+def test_scan_failure_persists_only_sanitized_provider_diagnostics(client):
+    from types import SimpleNamespace
+
+    class Pool:
+        demo = False
+        source = SimpleNamespace(adapter=SimpleNamespace(name="mock", search=lambda query: []),
+            capabilities=SimpleNamespace(demo=False), access_blocked=False, retry_at=0,
+            last_failure_code="rate_limited",
+            last_diagnostic={"stage": "fare_search", "http_status": 429, "retry_after": "60",
+                             "authorization": "must-not-be-saved", "response_bytes": 20})
+        sources = [source]
+
+        def _blocked(self, source):
+            return False
+
+        def observe(self, query, *, demo):
+            return [], ["mock"]
+
+    now = datetime(2026, 12, 29, tzinfo=UTC)
+    with client.app.state.sessions() as db:
+        db.add(ObservedRoute(id="candidate-dfw-las", source="operator_supplied",
+            route_kind="candidate", origin="DFW", destination="LAS", first_seen=now.isoformat(),
+            last_seen=now.isoformat(), observations=0, enabled=True))
+        assert scan_route_candidates(db, Pool(), {"discovery_enabled": True,
+            "discovery_budget_per_run": 1, "discovery_origins": ["DFW"]}, now, 30) == 0
+        task = db.query(ScanTask).one()
+        assert task.state == "provider_unavailable"
+        assert task.last_failure_code == "rate_limited"
+        assert task.provider_diagnostic == {"stage": "fare_search", "http_status": 429,
+                                            "retry_after": "60", "response_bytes": 20}

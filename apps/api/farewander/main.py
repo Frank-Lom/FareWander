@@ -895,7 +895,9 @@ def create_app(database_url=None):
             "scan_tasks": [{"id": task.id, "source": task.source, "origin": task.origin,
                             "destination": task.destination, "travel_date": task.travel_date,
                             "party": task.party, "state": task.state,
-                            "last_checked_at": task.last_checked_at, "updated_at": task.updated_at}
+                            "last_checked_at": task.last_checked_at, "updated_at": task.updated_at,
+                            "last_failure_code": task.last_failure_code,
+                            "provider_diagnostic": task.provider_diagnostic}
                            for task in db.scalars(select(ScanTask).order_by(
                                ScanTask.updated_at.desc()).limit(100))],
             "notifications": {"channels": channels,

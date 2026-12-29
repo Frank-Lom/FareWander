@@ -200,9 +200,11 @@ class ScanTask(Base):
     destination: Mapped[str] = mapped_column(String(3), index=True)
     travel_date: Mapped[str] = mapped_column(String(10), index=True)
     party: Mapped[int] = mapped_column(Integer)
-    state: Mapped[str] = mapped_column(String(16), index=True)
+    state: Mapped[str] = mapped_column(String(32), index=True)
     last_checked_at: Mapped[str | None] = mapped_column(String(40))
     updated_at: Mapped[str] = mapped_column(String(40), index=True)
+    last_failure_code: Mapped[str | None] = mapped_column(String(64))
+    provider_diagnostic: Mapped[dict | None] = mapped_column(JSON)
 
 
 class WorkerState(Base):

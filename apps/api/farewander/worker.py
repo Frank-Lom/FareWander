@@ -64,6 +64,25 @@ def refresh_bts_catalog(db, schedule_config, now):
         return 0
 
 
+def provider_diagnostic(source):
+    """Return only provider adapter's already-sanitized diagnostic fields."""
+    diagnostic = getattr(source, "last_diagnostic", None) or {}
+    allowed = ("stage", "http_status", "retry_after", "content_type", "response_bytes",
+               "missing_fields", "partial_coverage", "malformed_itineraries", "partial_fields")
+    safe = {}
+    for key in allowed:
+        value = diagnostic.get(key)
+        if isinstance(value, str):
+            safe[key] = value[:128]
+        elif isinstance(value, int) and not isinstance(value, bool):
+            safe[key] = value
+        elif isinstance(value, bool):
+            safe[key] = value
+        elif isinstance(value, list):
+            safe[key] = [str(item)[:80] for item in value[:16] if isinstance(item, str)]
+    return safe or None
+
+
 def scan_route_candidates(db, pool, schedule_config, now, history_days, provider_enabled=True):
     """Run a small rotating candidate queue only after explicit owner enablement."""
     if not provider_enabled or not schedule_config.get("discovery_enabled", False) or pool.demo:
@@ -74,12 +93,20 @@ def scan_route_candidates(db, pool, schedule_config, now, history_days, provider
     horizon = min(60, max(1, int(schedule_config.get("discovery_horizon_days", 14))))
     source = next((item for item in pool.sources if not item.capabilities.demo
                    and hasattr(item.adapter, "search")), None)
-    if source is None or pool._blocked(source):
+    if source is None:
         return 0
     adapter = source.adapter
     pending = list(db.scalars(select(ScanTask).where(
         ScanTask.source == adapter.name, ScanTask.state == "queued"
     ).order_by(ScanTask.updated_at, ScanTask.id).limit(budget)))
+    if pool._blocked(source):
+        for task in pending:
+            task.state, task.last_failure_code = "provider_unavailable", source.last_failure_code
+            task.provider_diagnostic, task.last_checked_at = provider_diagnostic(source), now.isoformat()
+            task.updated_at = now.isoformat()
+        if pending:
+            db.commit()
+        return 0
     if not pending:
         candidates_query = select(ObservedRoute).where(
             ObservedRoute.enabled.is_(True), ObservedRoute.route_kind == "candidate")
@@ -139,9 +166,13 @@ def scan_route_candidates(db, pool, schedule_config, now, history_days, provider
         if not observations:
             if source.last_failure_code == "budget_exhausted":
                 task.state, task.updated_at = "queued", now_check.isoformat()
+                task.last_failure_code = source.last_failure_code
+                task.provider_diagnostic = provider_diagnostic(source)
                 db.commit()
                 break
             task.state, task.last_checked_at = "provider_unavailable", now_check.isoformat()
+            task.last_failure_code = source.last_failure_code
+            task.provider_diagnostic = provider_diagnostic(source)
             task.updated_at = now_check.isoformat()
             db.commit()
             if source.access_blocked or source.retry_at > time.monotonic():
@@ -155,6 +186,7 @@ def scan_route_candidates(db, pool, schedule_config, now, history_days, provider
                       "observed" if match else
                       "empty" if all(observation.complete for observation in observations) else "checked_partial")
         task.last_checked_at, task.updated_at = now_check.isoformat(), now_check.isoformat()
+        task.last_failure_code, task.provider_diagnostic = None, None
         for observation in observations:
             record_observations(db, [observation])
             record_observation(db, query, observation)

@@ -102,8 +102,14 @@ class ProviderPool:
         if self.cache.redis is None:
             return False
         try:
-            source.access_blocked = bool(self.cache.redis.get(
-                f"farewander:provider:blocked:{source.adapter.name}"))
+            code = self.cache.redis.get(f"farewander:provider:blocked:{source.adapter.name}")
+            source.access_blocked = bool(code)
+            if code:
+                decoded = code.decode("utf-8", "replace") if isinstance(code, bytes) else str(code)
+                source.last_failure_code = decoded[:64]
+                source.last_diagnostic = {"stage": "persisted_access_block", "http_status": None,
+                                          "retry_after": None, "content_type": None,
+                                          "response_bytes": None, "missing_fields": []}
         except RedisError:
             return False
         return source.access_blocked
