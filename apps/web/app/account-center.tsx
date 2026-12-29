@@ -13,8 +13,8 @@ type Search = {
   arrival_after: string; arrival_before: string; return_after: string; return_before: string;
   return_arrival_after: string; return_arrival_before: string; sort: string;
 };
-type Alerts = { enabled: boolean; discord: boolean; email: boolean; browser_push: boolean; timezone: string;
-  quiet_start: number; quiet_end: number; minimum_drop_cents: number; discord_webhook_ids: string[] };
+type Alerts = { enabled: boolean; discord?: boolean; email?: boolean; browser_push?: boolean; timezone: string;
+  quiet_start: number; quiet_end: number; minimum_drop_cents: number; discord_webhook_ids?: string[] };
 type Wish = { id: string; name: string; search: Search; alerts: Alerts; watch_mode?: 'fixed' | 'rolling'; rolling_days?: number;
   last_scan_at?: string | null; next_scan_at?: string | null; matching_observations?: number; created_at?: string };
 type FareImport = { id: string; claimed_provider: string; origin: string; destination: string; date: string;
@@ -183,7 +183,7 @@ export default function AccountCenter({ api, csrf, username, initialSearch, wish
           <label className="checkbox"><input type="checkbox" checked={alerts.discord} onChange={event => setAlerts({ ...alerts, discord: event.target.checked })} /> Discord match alerts</label>
           <label className="checkbox"><input type="checkbox" checked={alerts.email} onChange={event => setAlerts({ ...alerts, email: event.target.checked })} /> Email match alerts</label>
           <label className="checkbox"><input type="checkbox" checked={alerts.browser_push} onChange={event => setAlerts({ ...alerts, browser_push: event.target.checked })} /> Browser push match alerts</label>
-          {alerts.discord && targets.length > 0 && <div className="webhook-selection"><strong>Send to</strong>{targets.map(item => <label className="checkbox" key={item.id}><input type="checkbox" disabled={!item.enabled} checked={alerts.discord_webhook_ids.includes(item.id)} onChange={event => setAlerts({ ...alerts, discord_webhook_ids: event.target.checked ? [...alerts.discord_webhook_ids, item.id] : alerts.discord_webhook_ids.filter(id => id !== item.id) })} />{item.name}{item.enabled ? '' : ' · disabled'}</label>)}</div>}
+          {alerts.discord && targets.length > 0 && <div className="webhook-selection"><strong>Send to</strong>{targets.map(item => <label className="checkbox" key={item.id}><input type="checkbox" disabled={!item.enabled} checked={(alerts.discord_webhook_ids || []).includes(item.id)} onChange={event => setAlerts({ ...alerts, discord_webhook_ids: event.target.checked ? [...(alerts.discord_webhook_ids || []), item.id] : (alerts.discord_webhook_ids || []).filter(id => id !== item.id) })} />{item.name}{item.enabled ? '' : ' · disabled'}</label>)}</div>}
         </fieldset>
         <button type="submit" disabled={saving || !draft.origins.length}>{saving ? 'Saving watch…' : editingId ? 'Save watch changes' : 'Create watch'}</button>
       </form>
