@@ -143,6 +143,48 @@ def test_scanner_persists_daily_request_units_and_stops_at_budget(client):
         assert db.scalar(select(ScanTask).where(ScanTask.state == "queued")) is not None
 
 
+def test_candidate_and_provider_observation_for_same_route_share_one_scan_task(client):
+    from types import SimpleNamespace
+    from farewander.provider_pool import Observation
+
+    class Adapter:
+        name = "mock_dedup_provider"
+        def search(self, query): return []
+
+    class Pool:
+        demo = False
+        def __init__(self):
+            self.calls = []
+            self.sources = [SimpleNamespace(adapter=Adapter(),
+                capabilities=SimpleNamespace(demo=False, requests_per_minute=12),
+                requests=0, access_blocked=False, retry_at=0, last_failure_code=None)]
+        def _blocked(self, source): return False
+        def observe(self, query, *, demo):
+            self.calls.append(query)
+            self.sources[0].requests += 1
+            stamp = datetime.now(UTC).isoformat()
+            return [Observation("mock_dedup_provider", stamp, stamp, [], False, False)], []
+
+    pool = Pool()
+    now = datetime(2026, 12, 30, tzinfo=UTC)
+    with client.app.state.sessions() as db:
+        db.add_all([
+            ObservedRoute(id="bts-dfw-las", source="BTS T-100 historical through 2026-09",
+                route_kind="candidate", origin="DFW", destination="LAS", first_seen=now.isoformat(),
+                last_seen=now.isoformat(), observations=0, enabled=True),
+            ObservedRoute(id="observed-dfw-las", source="frontier_http_unofficial",
+                route_kind="provider_observed", origin="DFW", destination="LAS", first_seen=now.isoformat(),
+                last_seen=now.isoformat(), observations=4, enabled=True),
+        ])
+        db.commit()
+        assert scan_route_candidates(db, pool, {"discovery_enabled": True,
+            "discovery_budget_per_run": 6, "discovery_daily_budget": 12,
+            "discovery_request_units_per_run": 12, "discovery_origins": ["DFW"]}, now, 30) == 1
+        assert len(pool.calls) == 1
+        assert db.scalar(select(ScanTask.id).where(ScanTask.origin == "DFW",
+                                                   ScanTask.destination == "LAS")) is not None
+
+
 def test_scan_failure_persists_only_sanitized_provider_diagnostics(client):
     from types import SimpleNamespace
 

@@ -201,9 +201,19 @@ def scan_route_candidates(db, pool, schedule_config, now, history_days, provider
         candidates_query = select(ObservedRoute).where(
             ObservedRoute.enabled.is_(True),
             ObservedRoute.route_kind.in_(("candidate", "provider_observed")))
-        routes = list(db.scalars(candidates_query))
-        if not routes:
+        catalog_rows = list(db.scalars(candidates_query))
+        if not catalog_rows:
             return 0
+        # A provider observation and a BTS candidate can describe the same
+        # direction. Keep the strongest row for ordering, then create one task
+        # per route/date/party so a cached duplicate cannot occupy a run slot.
+        unique_routes = {}
+        for route in catalog_rows:
+            key = (route.origin, route.destination)
+            current = unique_routes.get(key)
+            if current is None or route_priority(route, preferred, now) < route_priority(current, preferred, now):
+                unique_routes[key] = route
+        routes = list(unique_routes.values())
         routes.sort(key=lambda route: route_priority(route, preferred, now))
         cursor = db.get(RuntimeSetting, "discovery_cursor", with_for_update=True)
         state = dict(cursor.value) if cursor else {"tier_offsets": {}, "fallback": 0, "runs": 0}
