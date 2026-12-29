@@ -235,12 +235,26 @@ Public registration always creates a regular user account. It does not grant
 administrator access to the first registrant. Provision the owner token through
 the root-managed production environment and use it only at `/admin`; keep it
 outside Git and rotate it through the documented secret-management procedure.
-For owner onboarding, register the owner's account through the normal website,
-then use the owner-token console's Accounts section to promote that exact
-username to `admin`. Sign out and back in to verify the new role. Review any
-other public accounts before granting roles. The dashboard's bearer token is
-independent of the user's login and is never entered as a normal account
-password.
+The initial account is created once through `/api/admin/bootstrap`, which
+requires that owner token and refuses if an administrator or username `admin`
+already exists. It stores the requested initial `admin` / `admin` credentials
+as a password hash and sets `must_change_password`. Public login rejects that
+account until its password is changed; deployments never recreate or reset it.
+The protected one-time change is at `https://farewander.net/admin/setup` and
+requires the root-managed token plus a new password of at least 12 characters.
+Retrieve only the token over SSH with:
+
+```sh
+sudo awk -F= '$1 == "ADMIN_TOKEN" { print substr($0, index($0, "=") + 1) }' \
+  /etc/farewander/production.env
+```
+
+Do not paste the initial `admin` / `admin` password into the public login form.
+After changing it on the protected setup page, sign in at
+`https://farewander.net/wishes` with username `admin` and the new password,
+then open `https://farewander.net/admin`. Admin account sessions use CSRF
+protection; the root-managed token remains available as an operator recovery
+credential. Review other public accounts before granting roles.
 
 ### Anywhere route candidates and background discovery
 

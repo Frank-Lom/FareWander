@@ -30,7 +30,7 @@ from .models import AIRPORTS, AccountPreferences, Search, SearchResponse, WishIn
 from .notifications import preview
 from .runtime_provider import make_provider_pool
 from .route_catalog import record_candidates, record_observations, routes_for_origins
-from .security import Credentials, password_hash, password_valid, token_hash
+from .security import Credentials, InitialPassword, LoginCredentials, password_hash, password_valid, token_hash
 from .storage import (AccountPreference, AdminAudit, AlertEvent, DeliveryJob, DiscordChannel, DiscordJob, FareChange, FareObservation,
                       NotificationPreference, ObservedRoute, ProviderConfig, PushSubscription, RuntimeSetting, ScanRun, ScanTask,
                       Session, User, Wish, WorkerState, make_database)
@@ -143,8 +143,18 @@ def create_app(database_url=None):
 
     def admin(request: Request):
         expected = os.getenv("ADMIN_TOKEN", "")
-        if len(expected) < 32 or not hmac.compare_digest(request.headers.get("authorization", ""), f"Bearer {expected}"):
-            raise HTTPException(401, "Admin authentication required")
+        supplied = request.headers.get("authorization", "")
+        if len(expected) >= 32 and hmac.compare_digest(supplied, f"Bearer {expected}"):
+            return
+        session_token = token_hash(request.cookies.get("fw_session", ""))
+        with sessions() as db:
+            session = db.get(Session, session_token)
+            user = db.get(User, session.user_id) if session and session.expires > int(time.time()) else None
+            if not user or not user.active or user.role != "admin":
+                raise HTTPException(401, "Administrator account required")
+            if request.method not in {"GET", "HEAD", "OPTIONS"} and not hmac.compare_digest(
+                    request.headers.get("x-csrf-token", ""), session.csrf):
+                raise HTTPException(403, "Invalid CSRF token")
 
     @app.get("/api/health")
     def health():
@@ -291,7 +301,7 @@ def create_app(database_url=None):
         return issue_session(user, db, response)
 
     @app.post("/api/auth/login")
-    def login(credentials: Credentials, response: Response, db=Depends(db_session)):
+    def login(credentials: LoginCredentials, response: Response, db=Depends(db_session)):
         user = db.scalar(select(User).where(User.username == credentials.username.lower()))
         # Run scrypt for unknown users too, reducing username timing differences.
         valid = password_valid(credentials.password, user.password if user else password_hash("dummy-password"))
@@ -299,7 +309,33 @@ def create_app(database_url=None):
             raise HTTPException(401, "Invalid username or password")
         if not user.active:
             raise HTTPException(403, "Account is disabled")
+        if user.must_change_password:
+            raise HTTPException(403, "Use the protected administrator setup page to change the initial password")
         return issue_session(user, db, response)
+
+    @app.post("/api/admin/bootstrap", dependencies=[Depends(admin)], status_code=201)
+    def bootstrap_admin(db=Depends(db_session)):
+        if (db.scalar(select(func.count(User.id)).where(User.role == "admin"))
+                or db.scalar(select(User.id).where(User.username == "admin"))):
+            raise HTTPException(409, "Administrator bootstrap is disabled because an administrator already exists")
+        user = User(id=uuid4().hex, username="admin", password=password_hash("admin"),
+                    role="admin", active=True, must_change_password=True)
+        db.add(user)
+        audit(db, "user.bootstrap_created", user.id, {"username": "admin", "password_change_required": True})
+        db.commit()
+        return {"username": user.username, "must_change_password": True,
+                "note": "Initial password cannot be used for public login; change it at /admin/setup."}
+
+    @app.post("/api/admin/bootstrap/password", dependencies=[Depends(admin)])
+    def change_bootstrap_password(payload: InitialPassword, db=Depends(db_session)):
+        user = db.scalar(select(User).where(User.username == "admin"))
+        if not user or user.role != "admin" or not user.must_change_password:
+            raise HTTPException(409, "No initial administrator password change is pending")
+        user.password = password_hash(payload.new_password)
+        user.must_change_password = False
+        audit(db, "user.bootstrap_password_changed", user.id, {"username": "admin"})
+        db.commit()
+        return {"username": user.username, "must_change_password": False}
 
     @app.get("/api/auth/me")
     def me(session=Depends(current_user), db=Depends(db_session)):
@@ -664,7 +700,8 @@ def create_app(database_url=None):
                           "root_disk_free_bytes": shutil.disk_usage("/").free},
             "metrics": {**app.state.metrics, "cache_hits": app.state.cache.hits,
                         "cache_mode": app.state.cache.mode, "provider_health": app.state.providers.health()},
-            "users": [{"id": u.id, "username": u.username, "role": u.role, "active": u.active} for u in users],
+            "users": [{"id": u.id, "username": u.username, "role": u.role, "active": u.active,
+                       "must_change_password": u.must_change_password} for u in users],
             "providers": [provider_public(p) for p in providers],
             "provider_candidates": [{"kind": k, "capabilities": sorted(v)} for k, v in
                                     sorted(PROVIDER_CAPABILITIES.items())],
@@ -721,7 +758,8 @@ def create_app(database_url=None):
             user.role = update.role
         audit(db, "user.updated", user.id, {"active": user.active, "role": user.role})
         db.commit()
-        return {"id": user.id, "username": user.username, "role": user.role, "active": user.active}
+        return {"id": user.id, "username": user.username, "role": user.role,
+                "active": user.active, "must_change_password": user.must_change_password}
 
     @app.post("/api/admin/providers", dependencies=[Depends(admin)], status_code=201)
     def save_provider(input: ProviderInput, db=Depends(db_session)):

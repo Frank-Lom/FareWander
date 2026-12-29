@@ -1,13 +1,13 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 
 type Dashboard = {
   version: string; deployment: string; uptime_seconds: number;
   resources: Record<string, number | null>;
   metrics: { searches: number; errors: number; cache_hits: number; cache_mode: string; provider_health: ProviderHealth[] };
-  users: { id: string; username: string; role: string; active: boolean }[];
+  users: { id: string; username: string; role: string; active: boolean; must_change_password: boolean }[];
   providers: { id: string; name: string; kind: string; capabilities: string[]; limits: Record<string, number>;
     options: Record<string, unknown>; credential_configured: boolean; enabled: boolean; runtime_available: boolean; updated_at: string }[];
   provider_candidates: { kind: string; capabilities: string[] }[];
@@ -35,6 +35,9 @@ const candidates: Record<string, string[]> = {
 
 export default function AdminConsole() {
   const [token, setToken] = useState('');
+  const [csrf, setCsrf] = useState('');
+  const [adminUsername, setAdminUsername] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
   const [dashboard, setDashboard] = useState<Dashboard | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -50,13 +53,18 @@ export default function AdminConsole() {
   const [candidateRoutes, setCandidateRoutes] = useState('');
 
   const request = useCallback(async (path: string, init: RequestInit = {}) => {
+    const method = (init.method || 'GET').toUpperCase();
+    const headers = new Headers(init.headers);
+    headers.set('Content-Type', 'application/json');
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    if (csrf && !['GET', 'HEAD', 'OPTIONS'].includes(method)) headers.set('X-CSRF-Token', csrf);
     const response = await fetch(`/api${path}`, {
-      ...init, cache: 'no-store', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...init.headers },
+      ...init, cache: 'no-store', headers,
     });
     const body = response.status === 204 ? null : await response.json().catch(() => null);
     if (!response.ok) throw new Error(body?.detail || `Request failed (${response.status})`);
     return body;
-  }, [token]);
+  }, [token, csrf]);
 
   const refresh = useCallback(async () => {
     setBusy(true);
@@ -65,13 +73,39 @@ export default function AdminConsole() {
     finally { setBusy(false); }
   }, [request]);
 
-  useEffect(() => { if (token) void refresh(); }, [token, refresh]);
-
   async function action(path: string, init: RequestInit, message: string) {
     setBusy(true); setError(''); setNotice('');
     try { await request(path, init); setNotice(message); await refresh(); }
     catch (reason) { setError((reason as Error).message); }
     finally { setBusy(false); }
+  }
+
+  async function loginAccount(event: React.FormEvent) {
+    event.preventDefault(); setBusy(true); setError('');
+    try {
+      const response = await fetch('/api/auth/login', { method: 'POST', cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: adminUsername, password: adminPassword }) });
+      const body = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(body?.detail || `Request failed (${response.status})`);
+      setCsrf(body.csrf_token); setAdminPassword(''); setToken('');
+      const dashboardResponse = await fetch('/api/admin/dashboard', { cache: 'no-store' });
+      const dashboardBody = await dashboardResponse.json().catch(() => null);
+      if (!dashboardResponse.ok) throw new Error(dashboardBody?.detail || 'Administrator access denied.');
+      const next = dashboardBody as Dashboard;
+      setDashboard(next); setScanInterval(next.schedule.interval_seconds); setMaxWishes(next.schedule.max_wishes_per_run);
+      setHistoryDays(next.schedule.history_days); setAuditDays(next.schedule.audit_days);
+      setDiscoveryEnabled(next.schedule.discovery_enabled); setDiscoveryBudget(next.schedule.discovery_budget_per_run);
+      setDiscoveryOrigins(next.schedule.discovery_origins.join(', '));
+    } catch (reason) { setError((reason as Error).message); }
+    finally { setBusy(false); }
+  }
+
+  async function lockConsole() {
+    if (csrf) {
+      try { await request('/auth/logout', { method: 'POST' }); } catch { /* Clear local console state even if the session expired. */ }
+    }
+    setDashboard(null); setToken(''); setCsrf(''); setAdminUsername(''); setAdminPassword('');
   }
 
   async function saveProvider(event: React.FormEvent) {
@@ -90,14 +124,19 @@ export default function AdminConsole() {
 
   return <>
     <div className="demo-bar"><span className="status-dot" /> PRIVATE OWNER CONSOLE · UPSTREAM SCANS REMAIN BOUNDED</div>
-    <header className="site-header"><Link className="brand" href="/">↗ fare<span>wander</span>.</Link><nav aria-label="Main navigation"><Link href="/discover">Discover</Link><Link href="/wishes">Dream trips</Link><Link href="/diagnostics">Diagnostics</Link></nav><button className="account-button" onClick={() => { setDashboard(null); setToken(''); }}>Lock console</button></header>
+    <header className="site-header"><Link className="brand" href="/">↗ fare<span>wander</span>.</Link><nav aria-label="Main navigation"><Link href="/discover">Discover</Link><Link href="/wishes">Dream trips</Link><Link href="/diagnostics">Diagnostics</Link></nav><button className="account-button" onClick={() => { void lockConsole(); }}>Lock console</button></header>
     <main className="admin-console">
       <section className="admin-intro"><span className="eyebrow">PRIVATE OPERATIONS</span><h1>Make the details<br /><em>work for you.</em></h1><p className="intro">Provider credentials stay protected. The configured live provider uses bounded, shared-cache requests and may return incomplete observations.</p></section>
-      {!dashboard ? <form className="admin-login" onSubmit={event => { event.preventDefault(); setError(''); }}>
-        <label>Owner administrator token<input type="password" autoComplete="current-password" value={token} onChange={event => setToken(event.target.value)} /></label>
-        <button type="button" disabled={!token || busy} onClick={() => { void refresh(); }}>{busy ? 'Checking…' : 'Open private console'}</button>
+      {!dashboard ? <><form className="admin-login" onSubmit={loginAccount}>
+        <h2>Administrator account</h2>
+        <label>Username<input autoComplete="username" value={adminUsername} onChange={event => setAdminUsername(event.target.value)} required /></label>
+        <label>Password<input type="password" autoComplete="current-password" value={adminPassword} onChange={event => setAdminPassword(event.target.value)} required /></label>
+        <button disabled={busy || !adminUsername || !adminPassword}>{busy ? 'Checking…' : 'Open administrator console'}</button>
         {error && <p className="admin-error" role="alert">{error}</p>}
-      </form> : <>
+      </form><details className="admin-login"><summary>Use the protected operator token</summary>
+        <label>Operator token<input type="password" autoComplete="off" value={token} onChange={event => setToken(event.target.value)} /></label>
+        <button type="button" disabled={!token || busy} onClick={() => { void refresh(); }}>{busy ? 'Checking…' : 'Open private console'}</button>
+      </details></> : <>
         <div className="admin-topline"><p>Version {dashboard.version} · deployment <code>{dashboard.deployment.slice(0, 12)}</code> · up {Math.round(dashboard.uptime_seconds / 60)} min</p><button className="outline-button" disabled={busy} onClick={() => { void refresh(); }}>Refresh</button></div>
         {error && <p className="admin-error" role="alert">{error}</p>}{notice && <p className="admin-notice" role="status">{notice}</p>}
         <section className="admin-stats" aria-label="Application metrics">

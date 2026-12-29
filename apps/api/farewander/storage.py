@@ -15,6 +15,7 @@ class User(Base):
     password: Mapped[str] = mapped_column(Text)
     role: Mapped[str] = mapped_column(String(16), default="user", server_default="user")
     active: Mapped[bool] = mapped_column(default=True, server_default="true")
+    must_change_password: Mapped[bool] = mapped_column(default=False, server_default="false")
 
 
 class AccountPreference(Base):

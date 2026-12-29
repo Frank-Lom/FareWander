@@ -44,6 +44,23 @@ test('normal browser search sends the configured same-origin request', async ({ 
   expect(origins.every(origin => origin === new URL(page.url()).origin)).toBeTruthy();
 });
 
+test('protected first-admin setup requires a new password before account login', async ({ page }) => {
+  await page.route('**/api/admin/bootstrap/password', async route => {
+    const headers = await route.request().allHeaders();
+    expect(headers.authorization).toBe('Bearer one-time-owner-token');
+    expect(JSON.parse(route.request().postData() || '{}').new_password).toBe('new-owner-password-291');
+    await route.fulfill({ status: 200, contentType: 'application/json',
+      body: JSON.stringify({ username: 'admin', must_change_password: false }) });
+  });
+  await page.goto('/admin/setup');
+  await page.getByLabel('Protected setup token').fill('one-time-owner-token');
+  await page.getByLabel('New password · at least 12 characters').fill('new-owner-password-291');
+  await page.getByLabel('Confirm new password').fill('new-owner-password-291');
+  await page.getByRole('button', { name: 'Change the initial password' }).click();
+  await expect(page.getByRole('heading', { name: 'Password changed' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Go to account sign-in' })).toHaveAttribute('href', '/wishes');
+});
+
 test('account, saved dream trips and protected diagnostics', async ({ page }) => {
   await page.goto('/wishes');
   await page.getByRole('button', { name: 'Sign in / create account' }).click();

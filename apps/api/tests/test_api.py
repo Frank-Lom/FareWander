@@ -82,6 +82,35 @@ def test_admin_disabled_or_authenticated(client, monkeypatch):
     assert client.get("/api/admin/diagnostics", headers=good).status_code == 401
 
 
+def test_protected_initial_admin_bootstrap_forces_password_change_and_session_csrf(client):
+    admin = {"Authorization": "Bearer test-admin-" + "a" * 32}
+    assert client.post("/api/admin/bootstrap").status_code == 401
+    created = client.post("/api/admin/bootstrap", headers=admin)
+    assert created.status_code == 201
+    assert created.json()["must_change_password"] is True
+    with client.app.state.sessions() as db:
+        user = db.scalar(select(User).where(User.username == "admin"))
+        assert user.role == "admin" and user.must_change_password
+        assert user.password.startswith("scrypt$")
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "admin"}).status_code == 403
+    assert client.cookies.get("fw_session") is None
+    assert client.post("/api/admin/bootstrap", headers=admin).status_code == 409
+    assert client.post("/api/admin/bootstrap/password", json={"new_password": "long-enough-admin-password"}).status_code == 401
+    changed = client.post("/api/admin/bootstrap/password", headers=admin,
+                          json={"new_password": "new-secure-admin-password-291"})
+    assert changed.status_code == 200 and changed.json()["must_change_password"] is False
+    assert client.post("/api/admin/bootstrap/password", headers=admin,
+                       json={"new_password": "another-secure-admin-password-292"}).status_code == 409
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "admin"}).status_code == 401
+    login = client.post("/api/auth/login", json={
+        "username": "admin", "password": "new-secure-admin-password-291",
+    })
+    assert login.status_code == 200
+    assert client.get("/api/admin/dashboard").status_code == 200
+    assert client.post("/api/admin/scans").status_code == 403
+    assert client.post("/api/admin/scans", headers={"X-CSRF-Token": login.json()["csrf_token"]}).status_code == 202
+
+
 def test_observed_route_catalog_is_explicitly_incomplete_and_admin_controllable(client):
     with client.app.state.sessions() as db:
         db.add(ObservedRoute(id="route-test", source="frontier_http_unofficial", origin="DFW",
