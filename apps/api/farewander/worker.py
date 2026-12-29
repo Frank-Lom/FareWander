@@ -10,14 +10,14 @@ import redis
 from sqlalchemy import case, delete, func, select
 from .cache import SearchCache
 from .delivery import drain_deliveries, queue_for_wish
-from .discord import cipher, drain, schedule, trip_message
+from .discord import cipher, drain, schedule, schedule_webhook, trip_message
 from .history import record_observation, scope_key, trim_history
 from .matching import ranked_trips
 from .models import Search, ZONES, WishInput
 from .notifications import enqueue, preview
 from .runtime_provider import make_provider_pool
 from .route_catalog import record_observations
-from .storage import (AdminAudit, AlertEvent, DiscordChannel, ObservedRoute, RuntimeSetting, ScanRun,
+from .storage import (AdminAudit, AlertEvent, DiscordChannel, DiscordWebhook, ObservedRoute, RuntimeSetting, ScanRun,
                       ScanTask, Session, Wish, WorkerState, make_database)
 
 
@@ -227,10 +227,20 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
                 if enqueue(db, wish, trip, now):
                     queued += 1
                     if channels.get("discord", False) and parsed.alerts.discord and cipher() is not None:
-                        channel = db.get(DiscordChannel, wish.user_id, with_for_update=True)
-                        if channel:
-                            schedule(db, channel, now, trip_message(preview(trip)), wish_id=wish.id,
-                                     ident=f"{wish.id}:{trip.id}:{trip.total_cents}")
+                        selected = parsed.alerts.discord_webhook_ids
+                        endpoints_query = select(DiscordWebhook).where(
+                            DiscordWebhook.user_id == wish.user_id, DiscordWebhook.enabled.is_(True))
+                        if selected:
+                            endpoints_query = endpoints_query.where(DiscordWebhook.id.in_(selected))
+                        endpoints = list(db.scalars(endpoints_query.order_by(DiscordWebhook.id)))
+                        for endpoint in endpoints:
+                            schedule_webhook(db, endpoint, now, trip_message(preview(trip)), wish_id=wish.id,
+                                             ident=f"{wish.id}:{trip.id}:{trip.total_cents}:{endpoint.id}")
+                        if not endpoints and not selected:
+                            channel = db.get(DiscordChannel, wish.user_id, with_for_update=True)
+                            if channel:
+                                schedule(db, channel, now, trip_message(preview(trip)), wish_id=wish.id,
+                                         ident=f"{wish.id}:{trip.id}:{trip.total_cents}")
                     queued += queue_for_wish(db, wish, trip, now, channels)
         discovery_scanned = scan_route_candidates(db, pool, schedule_config, now, history_days)
         trim_history(db, now, history_days)

@@ -19,10 +19,11 @@ from sqlalchemy.exc import IntegrityError
 
 from .cache import SearchCache
 from .history import history_for
-from .admin import (PROVIDER_CAPABILITIES, ChannelFlagsUpdate, FlagsUpdate, NotificationPreferencesInput,
+from .admin import (ApplicationSettings, PasswordReset, PROVIDER_CAPABILITIES, ChannelFlagsUpdate, FlagsUpdate, NotificationPreferencesInput,
                     ProviderInput, PushSubscriptionInput, RouteCandidateBatch, RouteCatalogUpdate, ScheduleUpdate, UserUpdate,
                     encrypt_provider_credential, provider_public, runtime_channel_ready, secret_cipher)
-from .discord import DiscordSettings, cipher, protect, schedule
+from .discord import (DiscordSettings, DiscordWebhookInput, DiscordWebhookUpdate, cipher,
+                      protect, schedule, schedule_webhook)
 from .delivery import email_ready, push_ready
 from .fare_imports import FareModelInput, import_hash, normalize_fare_model
 from .matching import ranked_trips
@@ -31,7 +32,7 @@ from .notifications import preview
 from .runtime_provider import make_provider_pool
 from .route_catalog import record_candidates, record_observations, routes_for_origins
 from .security import Credentials, InitialPassword, LoginCredentials, password_hash, password_valid, token_hash
-from .storage import (AccountPreference, AdminAudit, AlertEvent, DeliveryJob, DiscordChannel, DiscordJob, FareChange, FareObservation,
+from .storage import (AccountPreference, AdminAudit, AlertEvent, DeliveryJob, DiscordChannel, DiscordJob, DiscordWebhook, FareChange, FareObservation,
                       NotificationPreference, ObservedRoute, ProviderConfig, PushSubscription, RuntimeSetting, ScanRun, ScanTask,
                       Session, User, Wish, WorkerState, make_database)
 from .storage import UserFareImport
@@ -173,6 +174,7 @@ def create_app(database_url=None):
         db.execute(select(User.id).limit(1))
         db.execute(select(FareObservation.id).limit(1))
         db.execute(select(DiscordChannel.user_id).limit(1))
+        db.execute(select(DiscordWebhook.id).limit(1))
         db.execute(select(RuntimeSetting.key).limit(1))
         db.execute(select(ProviderConfig.id).limit(1))
         db.execute(select(AdminAudit.id).limit(1))
@@ -277,6 +279,18 @@ def create_app(database_url=None):
 
     @app.post("/api/search", response_model=SearchResponse)
     def search(query: Search):
+        with sessions() as db:
+            settings = db.get(RuntimeSetting, "application_settings")
+            limits = settings.value if settings else {}
+        max_party = int(limits.get("max_party_size", 9))
+        max_origins = int(limits.get("max_origins", 8))
+        max_destinations = int(limits.get("max_destinations", 12))
+        max_days = int(limits.get("max_search_days", 180))
+        if query.party > max_party or len(query.origins) > max_origins or len(query.destinations) > max_destinations:
+            raise HTTPException(422, "Search exceeds the current party or airport limit")
+        if (query.end_date - query.start_date).days > max_days or (
+                query.return_end_date and (query.return_end_date - query.start_date).days > max_days):
+            raise HTTPException(422, "Search exceeds the configured travel horizon")
         app.state.metrics["searches"] += 1
         return search_results(query)
 
@@ -291,6 +305,9 @@ def create_app(database_url=None):
 
     @app.post("/api/auth/register", status_code=201)
     def register(credentials: Credentials, response: Response, db=Depends(db_session)):
+        settings = db.get(RuntimeSetting, "application_settings")
+        if settings and not settings.value.get("registration_enabled", True):
+            raise HTTPException(403, "New account registration is currently disabled")
         user = User(id=uuid4().hex, username=credentials.username.lower(), password=password_hash(credentials.password))
         db.add(user)
         try:
@@ -388,8 +405,17 @@ def create_app(database_url=None):
         db.delete(row)
         db.commit()
 
+    def validate_discord_targets(payload, user_id, db):
+        selected = payload.alerts.discord_webhook_ids
+        if selected:
+            owned_ids = set(db.scalars(select(DiscordWebhook.id).where(
+                DiscordWebhook.user_id == user_id, DiscordWebhook.id.in_(selected))))
+            if owned_ids != set(selected):
+                raise HTTPException(422, "A selected Discord webhook is unavailable for this account")
+
     @app.post("/api/wishes", status_code=201)
     def save_wish(payload: WishInput, session=Depends(current_user), db=Depends(db_session)):
+        validate_discord_targets(payload, session.user_id, db)
         if db.scalar(select(func.count(Wish.id)).where(Wish.user_id == session.user_id)) >= 30:
             raise HTTPException(409, "Maximum 30 wishes per account")
         wish = Wish(id=uuid4().hex, user_id=session.user_id, payload=payload.model_dump(mode="json"))
@@ -411,6 +437,7 @@ def create_app(database_url=None):
     @app.put("/api/wishes/{wish_id}")
     def update_wish(wish_id: str, payload: WishInput, session=Depends(current_user), db=Depends(db_session)):
         wish = owned(wish_id, session, db)
+        validate_discord_targets(payload, session.user_id, db)
         wish.payload = payload.model_dump(mode="json")
         db.commit()
         return {"id": wish.id, **wish.payload, "mode": "demo" if app.state.demo else "provider_observed"}
@@ -440,9 +467,92 @@ def create_app(database_url=None):
     @app.get("/api/discord")
     def discord_status(session=Depends(current_user), db=Depends(db_session)):
         channel = db.get(DiscordChannel, session.user_id)
+        endpoints = db.scalars(select(DiscordWebhook).where(DiscordWebhook.user_id == session.user_id)
+                               .order_by(DiscordWebhook.name).limit(10)).all()
+        global_row = db.get(RuntimeSetting, "notification_channels")
         return {"enabled": cipher() is not None, "configured": channel is not None,
                 "status": channel.status if channel else None,
-                "cooldown_minutes": channel.cooldown_minutes if channel else 30}
+                "cooldown_minutes": channel.cooldown_minutes if channel else 30,
+                "webhooks": [{"id": endpoint.id, "name": endpoint.name, "enabled": endpoint.enabled,
+                              "status": endpoint.status, "cooldown_minutes": endpoint.cooldown_minutes}
+                             for endpoint in endpoints],
+                "delivery_available": bool(global_row and global_row.value.get("discord"))
+                                      and runtime_channel_ready("discord")}
+
+    @app.post("/api/discord/webhooks", status_code=201)
+    def add_discord_webhook(payload: DiscordWebhookInput, session=Depends(current_user), db=Depends(db_session)):
+        if cipher() is None:
+            raise HTTPException(503, "Discord webhook encryption is not configured")
+        if db.scalar(select(func.count(DiscordWebhook.id)).where(
+                DiscordWebhook.user_id == session.user_id)) >= 10:
+            raise HTTPException(409, "Maximum 10 Discord webhooks per account")
+        try:
+            encrypted = protect(payload.webhook.get_secret_value())
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        endpoint = DiscordWebhook(id=uuid4().hex, user_id=session.user_id, name=payload.name,
+                                  encrypted_url=encrypted, cooldown_minutes=payload.cooldown_minutes)
+        db.add(endpoint)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(409, "A webhook with that name already exists") from None
+        return {"id": endpoint.id, "name": endpoint.name, "enabled": endpoint.enabled,
+                "cooldown_minutes": endpoint.cooldown_minutes, "status": endpoint.status}
+
+    @app.patch("/api/discord/webhooks/{webhook_id}")
+    def update_discord_webhook(webhook_id: str, payload: DiscordWebhookUpdate,
+                               session=Depends(current_user), db=Depends(db_session)):
+        endpoint = db.get(DiscordWebhook, webhook_id, with_for_update=True)
+        if not endpoint or endpoint.user_id != session.user_id:
+            raise HTTPException(404, "Discord webhook not found")
+        if payload.name is not None:
+            endpoint.name = payload.name
+        if payload.enabled is not None:
+            endpoint.enabled = payload.enabled
+            if not endpoint.enabled:
+                db.execute(delete(DiscordJob).where(DiscordJob.webhook_id == endpoint.id,
+                                                     DiscordJob.state == "pending"))
+        if payload.cooldown_minutes is not None:
+            endpoint.cooldown_minutes = payload.cooldown_minutes
+        if payload.webhook is not None:
+            try:
+                endpoint.encrypted_url = protect(payload.webhook.get_secret_value())
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+            endpoint.status = "ready"
+        db.commit()
+        return {"id": endpoint.id, "name": endpoint.name, "enabled": endpoint.enabled,
+                "cooldown_minutes": endpoint.cooldown_minutes, "status": endpoint.status}
+
+    @app.delete("/api/discord/webhooks/{webhook_id}", status_code=204)
+    def delete_discord_webhook(webhook_id: str, session=Depends(current_user), db=Depends(db_session)):
+        endpoint = db.get(DiscordWebhook, webhook_id, with_for_update=True)
+        if not endpoint or endpoint.user_id != session.user_id:
+            raise HTTPException(404, "Discord webhook not found")
+        db.execute(delete(DiscordJob).where(DiscordJob.webhook_id == endpoint.id))
+        for wish in db.scalars(select(Wish).where(Wish.user_id == session.user_id)):
+            payload = WishInput.model_validate(wish.payload)
+            selected = [item for item in payload.alerts.discord_webhook_ids if item != endpoint.id]
+            if selected != payload.alerts.discord_webhook_ids:
+                wish.payload = payload.model_copy(update={"alerts": payload.alerts.model_copy(
+                    update={"discord_webhook_ids": selected})}).model_dump(mode="json")
+        db.delete(endpoint)
+        db.commit()
+
+    @app.post("/api/discord/webhooks/{webhook_id}/test", status_code=202)
+    def test_discord_webhook(webhook_id: str, session=Depends(current_user), db=Depends(db_session)):
+        endpoint = db.get(DiscordWebhook, webhook_id, with_for_update=True)
+        if not endpoint or endpoint.user_id != session.user_id:
+            raise HTTPException(404, "Discord webhook not found")
+        global_row = db.get(RuntimeSetting, "notification_channels")
+        if not endpoint.enabled or not (global_row and global_row.value.get("discord")) \
+                or not runtime_channel_ready("discord"):
+            raise HTTPException(409, "Discord delivery is not enabled by the operator")
+        if not schedule_webhook(db, endpoint, datetime.now(UTC), "FareWander TEST · Explicit user-requested Discord test."):
+            raise HTTPException(429, "Wait at least one minute between test notifications")
+        return {"status": "queued"}
 
     @app.get("/api/notification-preferences")
     def notification_preferences(session=Depends(current_user), db=Depends(db_session)):
@@ -592,6 +702,7 @@ def create_app(database_url=None):
     @app.delete("/api/discord", status_code=204)
     def remove_discord(session=Depends(current_user), db=Depends(db_session)):
         db.execute(delete(DiscordJob).where(DiscordJob.user_id == session.user_id))
+        db.execute(delete(DiscordWebhook).where(DiscordWebhook.user_id == session.user_id))
         db.execute(delete(DiscordChannel).where(DiscordChannel.user_id == session.user_id))
         db.commit()
 
@@ -613,6 +724,7 @@ def create_app(database_url=None):
         db.execute(delete(Wish).where(Wish.user_id == session.user_id))
         db.execute(delete(Session).where(Session.user_id == session.user_id))
         db.execute(delete(DiscordJob).where(DiscordJob.user_id == session.user_id))
+        db.execute(delete(DiscordWebhook).where(DiscordWebhook.user_id == session.user_id))
         db.execute(delete(DiscordChannel).where(DiscordChannel.user_id == session.user_id))
         db.execute(delete(DeliveryJob).where(DeliveryJob.user_id == session.user_id))
         db.execute(delete(PushSubscription).where(PushSubscription.user_id == session.user_id))
@@ -633,7 +745,7 @@ def create_app(database_url=None):
                 "limitations": ([] if not app.state.demo else ["No live provider"]) + ["Searches are never reservations"]}
 
     @app.get("/api/admin/dashboard", dependencies=[Depends(admin)])
-    def admin_dashboard(db=Depends(db_session)):
+    def admin_dashboard(q: str = "", db=Depends(db_session)):
         schedule_row = db.get(RuntimeSetting, "schedule")
         schedule_data = {"interval_seconds": 43200, "max_wishes_per_run": 30,
                          "history_days": 30, "audit_days": 90, "discovery_enabled": False,
@@ -643,7 +755,15 @@ def create_app(database_url=None):
         flags = flag_row.value if flag_row else {"maintenance": False, "calendar_enabled": True}
         channels_row = db.get(RuntimeSetting, "notification_channels")
         channels = channels_row.value if channels_row else {"discord": False, "email": False, "browser_push": False}
-        users = db.scalars(select(User).order_by(User.username).limit(100)).all()
+        app_settings_row = db.get(RuntimeSetting, "application_settings")
+        app_settings = {"registration_enabled": True, "max_party_size": 9, "max_origins": 8,
+                        "max_destinations": 12, "max_search_days": 180,
+                        "notification_limit_per_hour": 20, **(app_settings_row.value if app_settings_row else {})}
+        user_query = select(User).order_by(User.username)
+        search_text = q.strip()[:64]
+        if search_text:
+            user_query = user_query.where(User.username.ilike(f"%{search_text}%"))
+        users = db.scalars(user_query.limit(100)).all()
         runs = db.scalars(select(ScanRun).order_by(ScanRun.requested_at.desc()).limit(20)).all()
         worker = db.get(WorkerState, "main")
         providers = db.scalars(select(ProviderConfig).order_by(ProviderConfig.name).limit(50)).all()
@@ -655,6 +775,7 @@ def create_app(database_url=None):
                   "observations": db.scalar(select(func.count(FareObservation.id))),
                   "changes": db.scalar(select(func.count(FareChange.id))),
                   "discord_pending": db.scalar(select(func.count(DiscordJob.id)).where(DiscordJob.state == "pending")),
+                  "discord_webhooks": db.scalar(select(func.count(DiscordWebhook.id))),
                   "delivery_pending": db.scalar(select(func.count(DeliveryJob.id)).where(DeliveryJob.status == "pending")),
                   "delivery_failed": db.scalar(select(func.count(DeliveryJob.id)).where(DeliveryJob.status == "failed")),
                   "observed_routes": db.scalar(select(func.count(ObservedRoute.id)).where(ObservedRoute.enabled.is_(True)))}
@@ -706,6 +827,7 @@ def create_app(database_url=None):
             "provider_candidates": [{"kind": k, "capabilities": sorted(v)} for k, v in
                                     sorted(PROVIDER_CAPABILITIES.items())],
             "schedule": schedule_data,
+            "application_settings": app_settings,
             "scan_runs": [{"id": run.id, "origin": run.origin, "status": run.status,
                            "requested_at": run.requested_at, "started_at": run.started_at,
                            "finished_at": run.finished_at, "scanned": run.scanned,
@@ -752,14 +874,30 @@ def create_app(database_url=None):
         user = db.get(User, user_id, with_for_update=True)
         if not user:
             raise HTTPException(404, "Account not found")
+        was_active_admin = user.active and user.role == "admin"
         if update.active is not None:
             user.active = update.active
         if update.role is not None:
             user.role = update.role
+        if was_active_admin and (user.role != "admin" or not user.active) and db.scalar(
+                select(func.count(User.id)).where(User.role == "admin", User.active.is_(True))) < 1:
+            raise HTTPException(409, "Cannot disable or demote the last active administrator")
         audit(db, "user.updated", user.id, {"active": user.active, "role": user.role})
         db.commit()
         return {"id": user.id, "username": user.username, "role": user.role,
                 "active": user.active, "must_change_password": user.must_change_password}
+
+    @app.put("/api/admin/users/{user_id}/password", dependencies=[Depends(admin)])
+    def reset_user_password(user_id: str, payload: PasswordReset, db=Depends(db_session)):
+        user = db.get(User, user_id, with_for_update=True)
+        if not user:
+            raise HTTPException(404, "Account not found")
+        user.password = password_hash(payload.new_password)
+        user.must_change_password = False
+        db.execute(delete(Session).where(Session.user_id == user.id))
+        audit(db, "user.password_reset", user.id, {"username": user.username, "sessions_revoked": True})
+        db.commit()
+        return {"id": user.id, "password_reset": True, "sessions_revoked": True}
 
     @app.post("/api/admin/providers", dependencies=[Depends(admin)], status_code=201)
     def save_provider(input: ProviderInput, db=Depends(db_session)):
@@ -831,6 +969,14 @@ def create_app(database_url=None):
         value = settings.model_dump()
         save_setting(db, "schedule", value)
         audit(db, "schedule.updated", "scheduler", value)
+        db.commit()
+        return value
+
+    @app.put("/api/admin/application-settings", dependencies=[Depends(admin)])
+    def update_application_settings(settings: ApplicationSettings, db=Depends(db_session)):
+        value = settings.model_dump()
+        save_setting(db, "application_settings", value)
+        audit(db, "application.settings.updated", "runtime", value)
         db.commit()
         return value
 

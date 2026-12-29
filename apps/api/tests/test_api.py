@@ -111,6 +111,71 @@ def test_protected_initial_admin_bootstrap_forces_password_change_and_session_cs
     assert client.post("/api/admin/scans", headers={"X-CSRF-Token": login.json()["csrf_token"]}).status_code == 202
 
 
+def test_admin_runtime_limits_user_search_and_password_reset(client):
+    admin = {"Authorization": "Bearer test-admin-" + "a" * 32}
+    created = client.post("/api/admin/bootstrap", headers=admin)
+    assert created.status_code == 201
+    assert client.post("/api/admin/bootstrap/password", headers=admin,
+                       json={"new_password": "initial-secure-owner-password"}).status_code == 200
+    account = client.post("/api/auth/register", json={
+        "username": "searchable_account", "password": "original-secure-user-password",
+    })
+    assert account.status_code == 201
+    with client.app.state.sessions() as db:
+        user = db.scalar(select(User).where(User.username == "searchable_account"))
+        user_id = user.id
+    result = client.get("/api/admin/dashboard?q=searchable", headers=admin).json()
+    assert [row["username"] for row in result["users"]] == ["searchable_account"]
+    reset = client.put(f"/api/admin/users/{user_id}/password", headers=admin,
+                       json={"new_password": "replacement-secure-user-password"})
+    assert reset.status_code == 200 and "password" not in reset.json()
+    assert client.post("/api/auth/login", json={"username": "searchable_account",
+                                                "password": "original-secure-user-password"}).status_code == 401
+    assert client.post("/api/auth/login", json={"username": "searchable_account",
+                                                "password": "replacement-secure-user-password"}).status_code == 200
+    assert client.patch(f"/api/admin/users/{user_id}", headers=admin,
+                        json={"active": False}).status_code == 200
+    assert client.patch(f"/api/admin/users/{user_id}", headers=admin,
+                        json={"active": True}).status_code == 200
+    settings = {"registration_enabled": False, "max_party_size": 3, "max_origins": 2,
+                "max_destinations": 4, "max_search_days": 30, "notification_limit_per_hour": 5}
+    assert client.put("/api/admin/application-settings", headers=admin, json=settings).status_code == 200
+    assert client.post("/api/auth/register", json={"username": "blocked_signup",
+                                                   "password": "blocked-secure-password"}).status_code == 403
+    assert client.post("/api/search", json={"origins": ["DFW"], "destinations": ["LAS"],
+                                             "party": 4}).status_code == 422
+    owner = client.get("/api/admin/dashboard?q=admin", headers=admin).json()["users"]
+    assert owner and owner[0]["username"] == "admin"
+    owner_id = owner[0]["id"]
+    assert client.patch(f"/api/admin/users/{owner_id}", headers=admin,
+                        json={"role": "user"}).status_code == 409
+
+
+def test_discord_webhooks_are_multiple_private_and_never_return_secrets(client, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setenv("DISCORD_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv("NOTIFICATION_EGRESS_ENABLED", "true")
+    user_headers = register(client, "discord_owner")
+    url = "https://discord.com/api/webhooks/1234567890123456/" + "a" * 32
+    first = client.post("/api/discord/webhooks", headers=user_headers, json={
+        "name": "Trips", "webhook": url, "cooldown_minutes": 20,
+    })
+    second = client.post("/api/discord/webhooks", headers=user_headers, json={
+        "name": "Price alerts", "webhook": url, "cooldown_minutes": 45,
+    })
+    assert first.status_code == second.status_code == 201
+    assert url not in first.text and url not in second.text
+    status = client.get("/api/discord").json()
+    assert [item["name"] for item in status["webhooks"]] == ["Price alerts", "Trips"]
+    client.post("/api/auth/logout", headers=user_headers)
+    other_headers = register(client, "other_discord_user")
+    assert client.patch(f"/api/discord/webhooks/{first.json()['id']}", headers=other_headers,
+                        json={"enabled": False}).status_code == 404
+    assert client.delete(f"/api/discord/webhooks/{second.json()['id']}",
+                         headers=other_headers).status_code == 404
+
+
 def test_observed_route_catalog_is_explicitly_incomplete_and_admin_controllable(client):
     with client.app.state.sessions() as db:
         db.add(ObservedRoute(id="route-test", source="frontier_http_unofficial", origin="DFW",

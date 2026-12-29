@@ -3,10 +3,12 @@ services:
   api:
     environment:
       DISCORD_ENCRYPTION_KEY_FILE: /run/secrets/discord_key
+      NOTIFICATION_EGRESS_ENABLED: 'true'
     secrets: [discord_key]
   worker:
     environment:
       DISCORD_ENCRYPTION_KEY_FILE: /run/secrets/discord_key
+      NOTIFICATION_EGRESS_ENABLED: 'true'
     secrets: [discord_key]
     networks: [private, discord_egress]
 networks:

@@ -62,6 +62,19 @@ class UserUpdate(BaseModel):
         return self
 
 
+class PasswordReset(BaseModel):
+    new_password: str = Field(min_length=12, max_length=128)
+
+
+class ApplicationSettings(BaseModel):
+    registration_enabled: bool = True
+    max_party_size: int = Field(default=9, ge=1, le=9)
+    max_origins: int = Field(default=8, ge=1, le=8)
+    max_destinations: int = Field(default=12, ge=1, le=12)
+    max_search_days: int = Field(default=180, ge=1, le=365)
+    notification_limit_per_hour: int = Field(default=20, ge=1, le=120)
+
+
 class ScheduleUpdate(BaseModel):
     interval_seconds: int = Field(ge=300, le=86400)
     max_wishes_per_run: int = Field(ge=1, le=30)

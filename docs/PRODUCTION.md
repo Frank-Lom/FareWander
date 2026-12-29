@@ -219,9 +219,9 @@ fee fields are returned.
 
 ## Administration and external integrations
 
-The owner-only operations console is at `https://farewander.net/admin` and
-requires the root-managed `ADMIN_TOKEN` from the external production
-environment. The token stays in browser memory. Production Compose grants no
+The administrator console is at `https://farewander.net/admin` and accepts a
+protected administrator session or the root-managed `ADMIN_TOKEN` from the
+external production environment. The token stays in browser memory. Production Compose grants no
 Docker socket, host access or published ports. Provider egress is limited to
 API and worker containers on the private bridge network; database and Redis
 remain private from inbound traffic.
@@ -237,9 +237,9 @@ the root-managed production environment and use it only at `/admin`; keep it
 outside Git and rotate it through the documented secret-management procedure.
 The initial account is created once through `/api/admin/bootstrap`, which
 requires that owner token and refuses if an administrator or username `admin`
-already exists. It stores the requested initial `admin` / `admin` credentials
-as a password hash and sets `must_change_password`. Public login rejects that
-account until its password is changed; deployments never recreate or reset it.
+already exists. It stores the requested initial credential only as a password hash and sets
+`must_change_password`. Public login rejects that account until its password
+is changed; deployments never recreate or reset it.
 The protected one-time change is at `https://farewander.net/admin/setup` and
 requires the root-managed token plus a new password of at least 12 characters.
 Retrieve only the token over SSH with:
@@ -249,12 +249,14 @@ sudo awk -F= '$1 == "ADMIN_TOKEN" { print substr($0, index($0, "=") + 1) }' \
   /etc/farewander/production.env
 ```
 
-Do not paste the initial `admin` / `admin` password into the public login form.
-After changing it on the protected setup page, sign in at
+The initial password cannot be used for public login. After changing it on the
+protected setup page, sign in at
 `https://farewander.net/wishes` with username `admin` and the new password,
 then open `https://farewander.net/admin`. Admin account sessions use CSRF
 protection; the root-managed token remains available as an operator recovery
-credential. Review other public accounts before granting roles.
+credential. Runtime registration and search limits are persistent and audited.
+Administrators can search, disable, promote and reset account passwords; resets
+revoke all active sessions. Review other accounts before granting roles.
 
 ### Anywhere route candidates and background discovery
 
@@ -283,10 +285,10 @@ and explicitly enabled its budget.
 ### Discord setup
 
 Discord delivery remains disabled until the owner has provisioned the
-root-managed key and optional egress overlay described below. Create a private
-Discord channel and webhook controlled by the owner, then install its webhook
-in the signed-in account's Discord settings. The webhook is encrypted in the
-database and is never returned by the API. Keep `/etc/farewander/production.env`
+root-managed key and optional egress overlay described below. Each signed-in account can add up to ten named, encrypted Discord webhooks,
+choose destinations per wish, set a cooldown, and explicitly queue a test.
+Secrets are never returned by the API. The owner controls global availability
+and the worker-only egress overlay. Keep `/etc/farewander/production.env`
 and `/etc/farewander/integration-secrets` root-managed; never put the webhook,
 Fernet key, or secret file contents in Git, shell history, a ticket, or logs.
 Prepare a dedicated key file outside the checkout at
@@ -299,7 +301,7 @@ the `compose.discord.yaml` overlay and read-only key mount before activation.
 Only then create `/etc/farewander/discord.enabled` and redeploy. The marker
 adds worker-only Discord egress. Enable the global Discord switch in `/admin`
 after deployment; each user must separately opt in for each wish. A Discord
-test sends one real, labeled test message to that user's configured channel;
+test sends one real, labeled test message to the selected user-owned webhook;
 do not run it without the channel owner's intent. Remove the marker and
 redeploy to turn external Discord delivery back off.
 

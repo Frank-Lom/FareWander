@@ -121,6 +121,20 @@ class DiscordChannel(Base):
     status: Mapped[str] = mapped_column(String(32), default="ready")
 
 
+class DiscordWebhook(Base):
+    __tablename__ = "discord_webhooks"
+    __table_args__ = (UniqueConstraint("user_id", "name", name="uq_discord_webhook_user_name"),)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    encrypted_url: Mapped[str] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(default=True, server_default="true")
+    cooldown_minutes: Mapped[int] = mapped_column(Integer, default=30, server_default="30")
+    last_test: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_delivery: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    status: Mapped[str] = mapped_column(String(32), default="ready", server_default="ready")
+
+
 class DiscordJob(Base):
     __tablename__ = "discord_jobs"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -129,6 +143,7 @@ class DiscordJob(Base):
     created: Mapped[int] = mapped_column(index=True)
     state: Mapped[str] = mapped_column(String(16), default="pending")
     wish_id: Mapped[str | None] = mapped_column(String(40))
+    webhook_id: Mapped[str | None] = mapped_column(ForeignKey("discord_webhooks.id"), index=True)
 
 
 class RuntimeSetting(Base):

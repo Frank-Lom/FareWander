@@ -13,7 +13,7 @@ from sqlalchemy import delete, select, update
 
 from .models import WishInput
 from .notifications import is_quiet
-from .storage import DiscordChannel, DiscordJob, Wish
+from .storage import DiscordChannel, DiscordJob, DiscordWebhook, Wish
 
 WEBHOOK = re.compile(r"https://discord\.com/api/webhooks/([0-9]{16,22})/([A-Za-z0-9_-]{32,150})\Z")
 
@@ -21,6 +21,20 @@ WEBHOOK = re.compile(r"https://discord\.com/api/webhooks/([0-9]{16,22})/([A-Za-z
 class DiscordSettings(BaseModel):
     webhook: SecretStr | None = None
     cooldown_minutes: int = Field(default=30, ge=5, le=1440)
+
+
+class DiscordWebhookInput(BaseModel):
+    name: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
+    webhook: SecretStr
+    cooldown_minutes: int = Field(default=30, ge=5, le=1440)
+
+
+class DiscordWebhookUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80,
+                             pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
+    webhook: SecretStr | None = None
+    enabled: bool | None = None
+    cooldown_minutes: int | None = Field(default=None, ge=5, le=1440)
 
 
 def cipher():
@@ -83,6 +97,30 @@ def schedule(db, channel, now, content, *, wish_id=None, ident=None):
     return True
 
 
+def schedule_webhook(db, endpoint, now, content, *, wish_id=None, ident=None):
+    timestamp = int(now.timestamp())
+    if wish_id is None:
+        if timestamp - endpoint.last_test < 60:
+            return False
+        endpoint.last_test = timestamp
+    else:
+        if timestamp - endpoint.last_delivery < endpoint.cooldown_minutes * 60:
+            return False
+        pending = db.scalar(select(DiscordJob.id).where(
+            DiscordJob.webhook_id == endpoint.id, DiscordJob.wish_id.is_not(None),
+            DiscordJob.state == "pending", DiscordJob.created >= timestamp - 7200).limit(1))
+        if pending:
+            return False
+    job_id = ident or uuid4().hex
+    if db.get(DiscordJob, job_id):
+        return False
+    endpoint.status = "queued"
+    db.add(DiscordJob(id=job_id, user_id=endpoint.user_id, content=content,
+                      created=timestamp, wish_id=wish_id, webhook_id=endpoint.id))
+    db.commit()
+    return True
+
+
 def trip_message(payload):
     cents = payload["indicative_total_cents"]
     price = "unknown" if cents is None else f"${cents // 100}.{cents % 100:02d} USD"
@@ -120,8 +158,10 @@ def drain(db, now, transport=send_message):
         job = db.get(DiscordJob, ident)
         if job is None:
             continue
-        channel = db.get(DiscordChannel, job.user_id)
-        if channel is None:
+        channel = db.get(DiscordChannel, job.user_id) if job.webhook_id is None else None
+        endpoint = db.get(DiscordWebhook, job.webhook_id) if job.webhook_id else None
+        target = endpoint or channel
+        if target is None or (endpoint is not None and (endpoint.user_id != job.user_id or not endpoint.enabled)):
             job.state = "cancelled"
             db.commit()
             continue
@@ -129,18 +169,19 @@ def drain(db, now, transport=send_message):
             wish = db.get(Wish, job.wish_id)
             rule = WishInput.model_validate(wish.payload).alerts if wish and wish.user_id == job.user_id else None
             if (not rule or not rule.enabled or not rule.discord or is_quiet(rule, now)
-                    or timestamp - channel.last_delivery < channel.cooldown_minutes * 60):
+                    or (rule.discord_webhook_ids and job.webhook_id not in rule.discord_webhook_ids)
+                    or timestamp - target.last_delivery < target.cooldown_minutes * 60):
                 job.state = "cancelled"
                 db.commit()
                 continue
-            channel.last_delivery = timestamp
+            target.last_delivery = timestamp
         try:
-            url = encryptor.decrypt(channel.encrypted_url.encode()).decode()
+            url = encryptor.decrypt(target.encrypted_url.encode()).decode()
         except (InvalidToken, UnicodeError):
             url = ""
         delivered = bool(url and transport(url, job.content))
-        channel.status = "delivered" if delivered else "failed"
-        job.state = channel.status
+        target.status = "delivered" if delivered else "failed"
+        job.state = target.status
         sent += int(delivered)
         db.commit()
     return sent

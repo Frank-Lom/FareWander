@@ -245,6 +245,7 @@ class AlertRule(Model):
     quiet_start: int = Field(default=22, ge=0, le=23)
     quiet_end: int = Field(default=8, ge=0, le=23)
     minimum_drop_cents: int = Field(default=0, ge=0)
+    discord_webhook_ids: list[str] = Field(default_factory=list, max_length=10)
 
     @field_validator("timezone")
     @classmethod
@@ -254,6 +255,13 @@ class AlertRule(Model):
         except ZoneInfoNotFoundError:
             raise ValueError("Unknown IANA timezone") from None
         return value
+
+    @field_validator("discord_webhook_ids")
+    @classmethod
+    def distinct_webhooks(cls, values):
+        if len(values) != len(set(values)) or any(not value.isalnum() or len(value) > 64 for value in values):
+            raise ValueError("Discord webhook selections must be distinct valid IDs")
+        return values
 
 
 class WishInput(Model):

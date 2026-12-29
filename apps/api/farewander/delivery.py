@@ -8,11 +8,11 @@ from hashlib import sha256
 from email.message import EmailMessage
 from pathlib import Path
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from .admin import secret_cipher
 from .models import AlertRule, WishInput
 from .notifications import is_quiet, preview
-from .storage import DeliveryJob, NotificationPreference, PushSubscription, RuntimeSetting, Wish
+from .storage import DeliveryJob, DiscordJob, NotificationPreference, PushSubscription, RuntimeSetting, Wish
 
 PUSH_HOSTS = ("fcm.googleapis.com", "updates.push.services.mozilla.com", "web.push.apple.com")
 
@@ -94,6 +94,18 @@ def queue_for_wish(db, wish, trip, now, channels):
             f"return {details['return_at'] or 'not included'}; {details['party']} travelers; {price}. "
             f"Source {details.get('source', 'fixture')}{award}. not verified or bookable; confirm directly with the supplier.")
     stamp, queued = int(now.timestamp()), 0
+    app_settings = db.get(RuntimeSetting, "application_settings")
+    hourly_limit = int((app_settings.value if app_settings else {}).get("notification_limit_per_hour", 20))
+    lower_bound = (now - timedelta(hours=1)).isoformat()
+    recent_email_push = db.scalar(select(func.count(DeliveryJob.id)).where(
+        DeliveryJob.user_id == wish.user_id, DeliveryJob.created_at >= lower_bound,
+        DeliveryJob.status.in_(["pending", "sending", "delivered"]))) or 0
+    recent_discord = db.scalar(select(func.count(DiscordJob.id)).where(
+        DiscordJob.user_id == wish.user_id, DiscordJob.created >= stamp - 3600,
+        DiscordJob.state.in_(["pending", "claimed", "delivered"]))) or 0
+    remaining_budget = max(0, hourly_limit - recent_email_push - recent_discord)
+    if not remaining_budget:
+        return 0
     push_exists = db.scalar(select(PushSubscription.id).where(
         PushSubscription.user_id == wish.user_id).limit(1))
     candidates = (("email", rule.email and pref.email_enabled and bool(pref.email_address),
@@ -101,6 +113,8 @@ def queue_for_wish(db, wish, trip, now, channels):
                   ("browser_push", rule.browser_push and pref.push_enabled and bool(push_exists),
                    pref.last_push_delivery))
     for channel, opted, last in candidates:
+        if remaining_budget <= 0:
+            break
         preference_rule = AlertRule(enabled=True, timezone=pref.timezone,
                                     quiet_start=pref.quiet_start, quiet_end=pref.quiet_end)
         if not channels.get(channel, False) or not opted or is_quiet(rule, now) or is_quiet(preference_rule, now):
@@ -121,6 +135,7 @@ def queue_for_wish(db, wish, trip, now, channels):
                            event_key=event_key, subject=f"{label}: {city}", content=body,
                            created_at=now.astimezone(UTC).isoformat(), status="pending"))
         queued += 1
+        remaining_budget -= 1
     if queued:
         db.commit()
     return queued
