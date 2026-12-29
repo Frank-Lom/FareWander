@@ -494,3 +494,61 @@ redirecting to apex. API health responses remain `private, no-store`. TCP 80
 has no listener; TCP 443 remains at Nginx. Available RAM was 667 MiB before
 transient cleanup and 692 MiB after; disk had 13 GiB free. Container memory:
 web 38 MiB, API 81 MiB, worker 70 MiB, Redis 10 MiB and PostgreSQL 41 MiB.
+
+### Round 9 administrator and application rollout · 2026-12-29
+
+Commit `6224575209716699449bee82c26751b1fc80d092` passed GitHub Actions run
+[52449363110](https://github.com/Frank-Lom/FareWander/actions/runs/52449363110).
+Migrations `0009` (first-admin password gate) and `0010` (per-user Discord
+webhooks) are applied. The bootstrap endpoint created one `admin` account
+because production had zero users and no administrator. The initial password
+change remains pending until the owner completes `/admin/setup`; the public
+login route rejects the bootstrap credential. Deployments cannot recreate or
+reset the administrator. Retrieve the setup token only through the SSH command
+above. No credential value is recorded here.
+
+The dashboard now supports account search, status and role changes, password
+resets that revoke sessions, audited application/search limits, runtime
+provider enablement, provider request budget, cache expiry, failure cooldown,
+retention, a single-request concurrency limit, scan scheduling, queue and route
+management, notification switches, resource metrics and audit history. Discord
+supports up to ten encrypted, named webhooks per account, per-wish destination
+selection, cooldowns, enable/disable and explicit user-requested test jobs. The
+root-managed Fernet key is installed at
+`/etc/farewander/integration-secrets/data.key` (mode `0440`, root and container
+GID 10001). The Discord Compose overlay gives only the worker the additional
+Discord egress network. The global Discord switch remains off; no test message
+was sent.
+
+A bounded normal same-origin browser-style POST to `/api/search` returned HTTP
+200 through Cloudflare for two adults, DFW–LAS, 2026-12-30. It returned 22 trip
+rows and one calendar date from `frontier_http_unofficial`; the provider marked
+the response partial (`complete: false`). The public response included the
+unofficial-source notice and remains non-bookable. Nginx recorded the request
+as HTTP 200. This verifies the public search path for this request and did not
+reproduce the earlier 403; it does not imply complete inventory coverage. The
+provider's global runtime control remains enabled and the 12-hour schedule
+remains configured.
+
+Production API, web, PostgreSQL and Redis are healthy; the worker is running.
+The `0010` migration and readiness checks completed. Public `/api/ready` returns
+200 over IPv4 and IPv6. `/admin/setup` is served over HTTPS. `www` redirects to
+the apex with path and query preserved; HTTP redirects to HTTPS. Origin TCP 80
+has no listener and is dropped by nftables; TCP 443 is limited to the current
+Cloudflare IPv4/IPv6 sets. Docker publishes no application or data ports.
+
+| Measurement after rollout | Value |
+|---|---:|
+| Host memory available | 618 MiB of 1.9 GiB; no swap |
+| Root disk available | 13 GiB of 25 GiB |
+| Web container memory | 42.9 MiB / 256 MiB |
+| API container memory | 93.6 MiB / 256 MiB |
+| Worker container memory | 68.3 MiB / 256 MiB |
+| Redis container memory | 11.1 MiB / 80 MiB |
+| PostgreSQL container memory | 46.6 MiB / 192 MiB |
+
+The owner still needs to change the initial administrator password at
+`https://farewander.net/admin/setup`. External Discord delivery requires a
+user to add their own webhook and opt in to a watch; the administrator must
+also enable the global channel before delivery or an explicit test can be
+queued.
