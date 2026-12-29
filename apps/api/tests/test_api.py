@@ -1,5 +1,5 @@
 from sqlalchemy import select
-from farewander.storage import User
+from farewander.storage import ObservedRoute, User
 from farewander.security import token_hash
 
 
@@ -56,7 +56,8 @@ def test_account_airport_preferences_are_private_and_validated(client):
     assert client.get("/api/account/preferences").status_code == 401
     headers = register(client)
     assert client.get("/api/account/preferences").json() == {
-        "home_origin": "DFW", "nearby_origins": [], "favorite_destinations": [],
+        "home_origin": None, "nearby_origins": [], "favorite_destinations": [],
+        "party_size": 2, "gowild_pass": False,
     }
     saved = client.put("/api/account/preferences", headers=headers, json={
         "home_origin": "DFW", "nearby_origins": ["DEN", "DAL"],
@@ -77,6 +78,23 @@ def test_admin_disabled_or_authenticated(client, monkeypatch):
     assert data["provider"]["live_enabled"] is False
     monkeypatch.delenv("ADMIN_TOKEN")
     assert client.get("/api/admin/diagnostics", headers=good).status_code == 401
+
+
+def test_observed_route_catalog_is_explicitly_incomplete_and_admin_controllable(client):
+    with client.app.state.sessions() as db:
+        db.add(ObservedRoute(id="route-test", source="frontier_http_unofficial", origin="DFW",
+                             destination="LAS", first_seen="2026-12-01T00:00:00+00:00",
+                             last_seen="2026-12-29T00:00:00+00:00", observations=2, enabled=True))
+        db.commit()
+    catalog = client.get("/api/routes?origin=DFW").json()
+    assert catalog["complete"] is False
+    assert catalog["routes"][0]["origin"] == "DFW"
+    assert catalog["routes"][0]["destination"] == "LAS"
+    assert client.post("/api/search", json={"origins": ["DFW"], "destinations": []}).status_code == 200
+    admin = {"Authorization": "Bearer test-admin-" + "a" * 32}
+    assert client.patch("/api/admin/routes/route-test", headers=admin,
+                        json={"enabled": False}).status_code == 200
+    assert client.get("/api/routes?origin=DFW").json()["routes"] == []
 
 
 def test_security_headers_origin_and_size(client):

@@ -23,6 +23,18 @@ class AccountPreference(Base):
     value: Mapped[dict] = mapped_column(JSON, nullable=False)
 
 
+class ObservedRoute(Base):
+    __tablename__ = "observed_routes"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source: Mapped[str] = mapped_column(String(64))
+    origin: Mapped[str] = mapped_column(String(3), index=True)
+    destination: Mapped[str] = mapped_column(String(3), index=True)
+    first_seen: Mapped[str] = mapped_column(String(40))
+    last_seen: Mapped[str] = mapped_column(String(40), index=True)
+    observations: Mapped[int] = mapped_column(Integer, default=0)
+    enabled: Mapped[bool] = mapped_column(default=True, server_default="true")
+
+
 class Session(Base):
     __tablename__ = "sessions"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -161,12 +173,27 @@ class ScanRun(Base):
     error_type: Mapped[str | None] = mapped_column(String(80))
 
 
+class ScanTask(Base):
+    """Deduplicated route/date inventory work selected within provider limits."""
+    __tablename__ = "scan_tasks"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source: Mapped[str] = mapped_column(String(64))
+    origin: Mapped[str] = mapped_column(String(3), index=True)
+    destination: Mapped[str] = mapped_column(String(3), index=True)
+    travel_date: Mapped[str] = mapped_column(String(10), index=True)
+    party: Mapped[int] = mapped_column(Integer)
+    state: Mapped[str] = mapped_column(String(16), index=True)
+    last_checked_at: Mapped[str | None] = mapped_column(String(40))
+    updated_at: Mapped[str] = mapped_column(String(40), index=True)
+
+
 class WorkerState(Base):
     __tablename__ = "worker_state"
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     started_at: Mapped[str] = mapped_column(String(40))
     heartbeat_at: Mapped[str] = mapped_column(String(40))
     last_success_at: Mapped[str | None] = mapped_column(String(40))
+    next_scan_at: Mapped[str | None] = mapped_column(String(40))
     status: Mapped[str] = mapped_column(String(16))
 
 

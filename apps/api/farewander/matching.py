@@ -52,6 +52,8 @@ def eligible_returns(query, outbound, reverse_legs):
             continue
         if not query.return_after <= departure.time() <= query.return_before:
             continue
+        if not query.return_arrival_after <= back.local_arrival.time() <= query.return_arrival_before:
+            continue
         if query.return_fare != "any" and back.quote.fare_mode != query.return_fare:
             continue
         stay = (back.departure - outbound.arrival).total_seconds() / 3600
@@ -90,6 +92,8 @@ def ranked_trips(query: Search, quotes: list[Quote], *, limit=None, known_price_
                 continue
             if not query.departure_after <= departure.time() <= query.departure_before:
                 continue
+            if not query.arrival_after <= out.local_arrival.time() <= query.arrival_before:
+                continue
             if query.trip_type == "one_way":
                 returns = [(None, None)]
             else:
@@ -120,6 +124,8 @@ def ranked_trips(query: Search, quotes: list[Quote], *, limit=None, known_price_
                 primary = price
                 if query.sort == "stay":
                     primary = stay if stay is not None else float("inf")
+                elif query.sort == "longest":
+                    primary = -stay if stay is not None else float("inf")
                 elif query.sort == "travel":
                     primary = out.duration + (back.duration if back else 0)
                 raw_id = f"{out.quote.id}/{back.quote.id if back else 'none'}/{query.party}"

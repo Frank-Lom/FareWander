@@ -69,6 +69,10 @@ class ScheduleUpdate(BaseModel):
     audit_days: int = Field(default=90, ge=1, le=365)
 
 
+class RouteCatalogUpdate(BaseModel):
+    enabled: bool
+
+
 class FlagsUpdate(BaseModel):
     maintenance: bool
     calendar_enabled: bool = True

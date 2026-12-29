@@ -143,9 +143,13 @@ class Search(Model):
     max_total_cents: int | None = Field(default=None, ge=0, le=10000000)
     departure_after: time = time(0)
     departure_before: time = time(23, 59)
+    arrival_after: time = time(0)
+    arrival_before: time = time(23, 59)
     return_after: time = time(0)
     return_before: time = time(23, 59)
-    sort: Literal["price", "stay", "travel"] = "price"
+    return_arrival_after: time = time(0)
+    return_arrival_before: time = time(23, 59)
+    sort: Literal["price", "stay", "longest", "travel"] = "price"
 
     @field_validator("origins", "destinations")
     @classmethod
@@ -169,20 +173,26 @@ class Search(Model):
             raise ValueError("Maximum stay must be at least minimum stay")
         if self.min_layover_minutes > self.max_layover_minutes:
             raise ValueError("Invalid layover bounds")
-        for a, b in [(self.departure_after, self.departure_before), (self.return_after, self.return_before)]:
+        for a, b in [(self.departure_after, self.departure_before), (self.arrival_after, self.arrival_before),
+                     (self.return_after, self.return_before),
+                     (self.return_arrival_after, self.return_arrival_before)]:
             if a > b or a.tzinfo or b.tzinfo:
                 raise ValueError("Use ordered local departure-time bounds")
         return self
 
 
 class AccountPreferences(Model):
-    home_origin: str = "DFW"
+    home_origin: str | None = None
     nearby_origins: list[str] = Field(default_factory=list, max_length=7)
     favorite_destinations: list[str] = Field(default_factory=list, max_length=12)
+    party_size: int = Field(default=2, ge=1, le=9)
+    gowild_pass: bool = False
 
     @field_validator("home_origin")
     @classmethod
     def airport_code(cls, value):
+        if value is None:
+            return None
         value = value.strip().upper()
         if len(value) != 3 or not value.isascii() or not value.isalpha():
             raise ValueError("Use a three-letter airport code")
@@ -198,7 +208,7 @@ class AccountPreferences(Model):
 
     @model_validator(mode="after")
     def distinct_origins(self):
-        if self.home_origin in self.nearby_origins:
+        if self.home_origin is not None and self.home_origin in self.nearby_origins:
             raise ValueError("Nearby airports must not include the home airport")
         return self
 

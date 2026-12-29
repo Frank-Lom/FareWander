@@ -3,18 +3,20 @@ import argparse
 import json
 import os
 import time
+from hashlib import sha256
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 import redis
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select
 from .cache import SearchCache
 from .delivery import drain_deliveries, queue_for_wish
 from .discord import cipher, drain, schedule, trip_message
 from .history import record_observation, scope_key, trim_history
 from .matching import ranked_trips
-from .models import WishInput
+from .models import ZONES, WishInput
 from .notifications import enqueue, preview
 from .runtime_provider import make_provider_pool
-from .storage import (AdminAudit, AlertEvent, DiscordChannel, RuntimeSetting, ScanRun, Session,
+from .storage import (AdminAudit, AlertEvent, DiscordChannel, RuntimeSetting, ScanRun, ScanTask, Session,
                       Wish, WorkerState, make_database)
 
 
@@ -47,6 +49,7 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
         channels = channels_row.value if channels_row else {}
         db.execute(delete(Session).where(Session.expires < int(now.timestamp())))
         db.execute(delete(AlertEvent).where(AlertEvent.created_at < (now - timedelta(days=30)).isoformat()))
+        db.execute(delete(ScanTask).where(ScanTask.updated_at < (now - timedelta(days=90)).isoformat()))
         db.execute(delete(AdminAudit).where(
             AdminAudit.created_at < (now - timedelta(days=audit_days)).isoformat()))
         db.commit()
@@ -56,9 +59,13 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
         count = db.scalar(select(func.count(Wish.id)).where(active))
         interval = min(86400, max(300, int(schedule_config.get("interval_seconds", 43200))))
         start = (int(now.timestamp()) // interval * max_wishes) % count if count else 0
-        wishes = list(db.scalars(select(Wish).where(active).order_by(Wish.id).offset(start).limit(max_wishes)))
+        upcoming = Wish.payload["search"]["start_date"].as_string()
+        priority = case((upcoming >= now.date().isoformat(), 0), else_=1)
+        wishes = list(db.scalars(select(Wish).where(active).order_by(priority, upcoming, Wish.id)
+                                 .offset(start).limit(max_wishes)))
         if count > max_wishes and len(wishes) < max_wishes:
-            wishes += list(db.scalars(select(Wish).where(active).order_by(Wish.id).limit(max_wishes - len(wishes))))
+            wishes += list(db.scalars(select(Wish).where(active).order_by(priority, upcoming, Wish.id)
+                                      .limit(max_wishes - len(wishes))))
         matches = {}
         recorded = set()
         if pool is None:
@@ -69,7 +76,43 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
             query = parsed.search
             key = query.model_dump_json()
             if key not in matches:
+                adapter = next((source.adapter for source in pool.sources
+                                if hasattr(source.adapter, "plan") and source.capabilities.demo == pool.demo), None)
+                planned = adapter.plan(query) if adapter else []
+                stamp = datetime.now(UTC).isoformat()
+                task_rows = {}
+                for origin, destination, day in planned:
+                    task_id = sha256(f"{adapter.name}:{origin}:{destination}:{day}:{query.party}".encode()).hexdigest()
+                    task = db.get(ScanTask, task_id, with_for_update=True)
+                    if task is None:
+                        task = ScanTask(id=task_id, source=adapter.name, origin=origin,
+                                        destination=destination, travel_date=day.isoformat(), party=query.party,
+                                        state="queued", updated_at=stamp)
+                        db.add(task)
+                    else:
+                        task.state, task.updated_at = "queued", stamp
+                    task_rows[(origin, destination, day)] = task
+                if task_rows:
+                    db.commit()
                 observations, _ = pool.observe(query, demo=pool.demo)
+                if task_rows:
+                    unavailable = not observations
+                    for (origin, destination, day), task in task_rows.items():
+                        task.last_checked_at = stamp
+                        task.updated_at = datetime.now(UTC).isoformat()
+                        if unavailable:
+                            task.state = "provider_unavailable"
+                        else:
+                            has_match = any(
+                                segment.origin == origin and segment.destination == destination and
+                                segment.departure.astimezone(ZoneInfo(ZONES.get(origin, "UTC"))).date() == day
+                                for observation in observations for quote in observation.quotes
+                                for segment in quote.segments
+                            )
+                            task.state = ("cached" if all(obs.cached for obs in observations) else
+                                          "observed" if has_match else
+                                          "empty" if all(obs.complete for obs in observations) else "checked_partial")
+                    db.commit()
                 for observation in observations:
                     snapshot = (scope_key(query), observation.source)
                     if snapshot not in recorded:

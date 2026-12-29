@@ -412,6 +412,18 @@ def test_http_adapter_has_bounded_rotating_scans_and_requires_selected_routes():
     assert caught.value.code == "configuration_missing"
 
 
+def test_http_adapter_plan_exposes_only_bounded_route_date_work():
+    adapter = FrontierHTTPAdapter(max_operations=2)
+    query = Search(origins=["DFW"], destinations=["LAS", "DEN"],
+                   start_date=date(2027, 1, 15), end_date=date(2027, 1, 17),
+                   trip_type="round_trip", return_end_date=date(2027, 1, 18))
+    selected = adapter.plan(query)
+    assert len(selected) == 2
+    assert selected == adapter.last_selected
+    assert all(origin != destination and isinstance(day, date)
+               for origin, destination, day in selected)
+
+
 def test_http_adapter_uses_shared_redis_lock_for_single_request_concurrency():
     lock = DistributedLock()
     redis = LockRedis(lock)

@@ -134,7 +134,7 @@ def test_separate_return_horizon_and_paid_fallback():
     assert all(t.outbound.segments[0].departure.date().day == 15 for t in trips)
 
 
-@pytest.mark.parametrize("sort", ["price", "stay", "travel"])
+@pytest.mark.parametrize("sort", ["price", "stay", "longest", "travel"])
 def test_top_k_matches_full_rank_and_exact_count(sort):
     from farewander.matching import ranked_trips
     query = Search(sort=sort, destinations=["LAS", "LGA", "MCO"])

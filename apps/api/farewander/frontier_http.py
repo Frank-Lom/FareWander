@@ -354,10 +354,12 @@ class FrontierHTTPAdapter:
         self._opener_factory = opener_factory or self._new_opener
         self._coordination_redis = coordination_redis
         self._lock = threading.Lock()
+        self._planned = threading.local()
         self._last_operation_at = 0.0
         self.last_operation_count = 0
         self.last_partial = False
         self.last_diagnostic = None
+        self.last_selected = []
 
     @staticmethod
     def _new_opener():
@@ -411,6 +413,13 @@ class FrontierHTTPAdapter:
         interval = 43200
         start = (int(time.time()) // interval * count) % len(operations)
         return (operations[start:] + operations[:start])[:count]
+
+    def plan(self, query):
+        """Return this bounded scan's route/date work list without making requests."""
+        self.last_selected = self._selected(self._operations(query))
+        self._planned.signature = query.model_dump_json()
+        self._planned.operations = list(self.last_selected)
+        return list(self.last_selected)
 
     def _fetch(self, origin, destination, travel_date, party):
         query = urlencode({
@@ -486,7 +495,13 @@ class FrontierHTTPAdapter:
 
     def search(self, query: Search):
         operations = self._operations(query)
-        selected = self._selected(operations)
+        signature = query.model_dump_json()
+        if getattr(self._planned, "signature", None) == signature:
+            selected = self._planned.operations
+            del self._planned.signature
+            del self._planned.operations
+        else:
+            selected = self.plan(query)
         self.last_partial = len(selected) < len(operations)
         self.last_operation_count = 0
         if not selected:
