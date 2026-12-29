@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 from cryptography.fernet import Fernet
-from pydantic import BaseModel, Field, SecretStr, model_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 PROVIDER_CAPABILITIES = {
     "frontier_gowild": {"pass"},
@@ -67,6 +67,30 @@ class ScheduleUpdate(BaseModel):
     max_wishes_per_run: int = Field(ge=1, le=30)
     history_days: int = Field(ge=1, le=90)
     audit_days: int = Field(default=90, ge=1, le=365)
+    discovery_enabled: bool = False
+    discovery_budget_per_run: int = Field(default=0, ge=0, le=6)
+    discovery_origins: list[str] = Field(default_factory=list, max_length=8)
+
+    @field_validator("discovery_origins")
+    @classmethod
+    def valid_discovery_origins(cls, values):
+        normalized = list(dict.fromkeys(value.strip().upper() for value in values))
+        if any(not re.fullmatch(r"[A-Z]{3}", value, flags=re.ASCII) for value in normalized):
+            raise ValueError("Discovery origins must be three-letter airport codes")
+        return normalized
+
+
+class RouteCandidateBatch(BaseModel):
+    routes: list[str] = Field(min_length=1, max_length=3000)
+
+    @field_validator("routes")
+    @classmethod
+    def valid_routes(cls, values):
+        normalized = list(dict.fromkeys(value.strip().upper() for value in values))
+        if any(not re.fullmatch(r"[A-Z]{3}-[A-Z]{3}", value, flags=re.ASCII)
+               or value[:3] == value[4:] for value in normalized):
+            raise ValueError("Candidate routes must be distinct airport pairs such as DFW-LAS")
+        return normalized
 
 
 class RouteCatalogUpdate(BaseModel):

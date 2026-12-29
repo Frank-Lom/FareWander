@@ -3,7 +3,7 @@ import hashlib
 import os
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import case, select
 from sqlalchemy.exc import IntegrityError
 
 from .storage import ObservedRoute
@@ -34,7 +34,11 @@ def record_observations(db, observations):
             first, last = quote.segments[0], quote.segments[-1]
             db.add(ObservedRoute(id=ident, source=observation.source, origin=first.origin,
                                  destination=last.destination, first_seen=seen, last_seen=seen,
+                                 route_kind="provider_observed",
                                  observations=0 if observation.cached else 1, enabled=True))
+        elif row.route_kind != "provider_observed":
+            row.route_kind, row.last_seen = "provider_observed", seen
+            row.source, row.observations = observation.source, 1
         elif seen > row.last_seen:
             row.last_seen = seen
             if not observation.cached:
@@ -61,6 +65,29 @@ def routes_for_origins(db, origins, *, now=None):
     cutoff = (now - timedelta(days=age_days)).isoformat()
     return list(db.scalars(select(ObservedRoute).where(
         ObservedRoute.enabled.is_(True), ObservedRoute.origin.in_(origins),
-        ObservedRoute.last_seen >= cutoff,
-    ).order_by(ObservedRoute.observations.desc(), ObservedRoute.last_seen.desc(),
+        ((ObservedRoute.route_kind == "candidate") | (ObservedRoute.last_seen >= cutoff)),
+    ).order_by(case((ObservedRoute.route_kind == "provider_observed", 0), else_=1),
+               ObservedRoute.observations.desc(), ObservedRoute.last_seen.desc(),
                ObservedRoute.destination).limit(200)))
+
+
+def record_candidates(db, routes, *, now=None):
+    """Store operator-supplied route candidates without claiming service or inventory."""
+    now = now or datetime.now(UTC)
+    stamp = now.isoformat()
+    candidates = {
+        route_id("operator_candidate", origin, destination): (origin, destination)
+        for origin, destination in routes if origin != destination
+    }
+    existing = {row.id: row for row in db.scalars(
+        select(ObservedRoute).where(ObservedRoute.id.in_(candidates))) } if candidates else {}
+    for ident, (origin, destination) in candidates.items():
+        row = existing.get(ident)
+        if row is None:
+            db.add(ObservedRoute(id=ident, source="operator_supplied", route_kind="candidate",
+                                 origin=origin, destination=destination, first_seen=stamp,
+                                 last_seen=stamp, observations=0, enabled=True))
+        elif row.route_kind == "candidate":
+            row.enabled, row.last_seen = True, stamp
+    db.commit()
+    return len(candidates)

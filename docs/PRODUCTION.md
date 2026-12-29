@@ -231,6 +231,70 @@ storage, runtime flags and audit review. Provider activation is controlled by
 the root-managed production environment, independently of notification
 configuration.
 
+Public registration always creates a regular user account. It does not grant
+administrator access to the first registrant. Provision the owner token through
+the root-managed production environment and use it only at `/admin`; keep it
+outside Git and rotate it through the documented secret-management procedure.
+
+### Anywhere route candidates and background discovery
+
+Anywhere search uses two separately labeled sets: `candidate` routes supplied
+by an operator, and `provider_observed` routes returned by a real provider.
+Candidate routes are not evidence that an airline operates the route and do
+not indicate fare or seat availability. The catalog is deliberately incomplete.
+Import only a permitted schedule-derived list or owner-supplied airport pairs
+from `/admin` as JSON, for example `{"routes":["DFW-LAS","DFW-MCO"]}`.
+Each import accepts up to 3,000 distinct `AAA-BBB` pairs. Source attribution
+is retained as `operator_supplied`; repeated imports are deduplicated.
+
+Candidate scanning is off by default and the default per-run budget is zero.
+After importing candidates, an owner can explicitly enable discovery, choose
+up to six checks per scheduled run, and set up to eight priority origin codes.
+The baseline schedule remains 12 hours. The worker rotates across the saved
+candidate list and upcoming travel dates instead of repeatedly favoring only
+the first batch. It uses the existing shared result cache and provider request
+budget, and records each outcome as cached, observed, complete empty,
+partial, or provider unavailable. Successful fare history and scan tasks are
+stored in PostgreSQL and survive service restarts. A blocked provider stops
+the scan. Manual scans do not override those controls. The feature must remain
+disabled until the operator has supplied an appropriate route candidate list
+and explicitly enabled its budget.
+
+### Discord setup
+
+Discord delivery remains disabled until the owner has provisioned the
+root-managed key and optional egress overlay described below. Create a private
+Discord channel and webhook controlled by the owner, then install its webhook
+in the signed-in account's Discord settings. The webhook is encrypted in the
+database and is never returned by the API. Keep `/etc/farewander/production.env`
+and `/etc/farewander/integration-secrets` root-managed; never put the webhook,
+Fernet key, or secret file contents in Git, shell history, a ticket, or logs.
+Only after validating the `compose.discord.yaml` overlay and protected key
+mount should the owner set the `/etc/farewander/discord.enabled` marker and
+enable the global Discord switch in `/admin`. A user must separately opt in
+for each wish. A Discord test sends one real, labeled test message to that
+user's configured channel; do not run it without the channel owner's intent.
+Remove the marker and redeploy to turn external Discord delivery back off.
+
+### HTTP 403 investigation
+
+The retained acceptance failure was a scripted `POST /api/search` and did not
+include a browser `Origin` header. FareWander permits a missing `Origin`; when
+present, it requires an exact match to `PUBLIC_ORIGIN`. Production configuration
+was verified to equal `https://farewander.net`. `/api/search` is public and is
+not behind the signed-in CSRF check. Nginx access logs and application logs
+contained no matching 403 for the failed probe; no Frontier request is shown.
+The response therefore did not originate from FareWander or Frontier, but
+available evidence does not distinguish Cloudflare from another upstream edge
+rule because the response's Cloudflare Ray ID and security event were not
+retained. No Cloudflare control was changed and no retry was sent. To resolve
+the remaining source, the owner should use the ordinary website workflow and,
+if it still fails, inspect Cloudflare Security Events for the request timestamp
+and Ray ID, then adjust only the specific matching rule if warranted. A
+same-origin application test confirms that `Origin: https://farewander.net`
+passes FareWander's origin check; it does not validate the external Cloudflare
+browser path.
+
 Email, browser push and Discord integrations remain disabled unless explicitly
 approved. Their protected files belong under
 `/etc/farewander/integration-secrets` with directory mode `0750` and

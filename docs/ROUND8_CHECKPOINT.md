@@ -12,6 +12,22 @@ Updated 2026-12-29. GitHub remains the code source of truth. Production rollout 
 - Added same-day, weekend, and 1–2 night search presets; arrival-time bounds; and longest-stay sorting.
 - Updated owner dashboard provider state, observed route coverage, and selected route/date task visibility.
 
+## Round 8 acceptance follow-up in progress
+
+- Added migration `0008` to keep operator-supplied candidate routes distinct from provider-observed routes. Candidate records are never labeled fresh provider data; imports are admin-token protected and capped at 3,000 airport pairs per batch.
+- Added an optional background candidate scanner. It is off by default, has a zero default per-run budget (maximum six), accepts selected priority origins, rotates route and upcoming date cursors, honors the provider pool's shared cache/request budget and persistent access-denial state, and saves task/history state in PostgreSQL. A focused mocked test covers operation with no users or wishes and rotation beyond the first batch.
+- The dashboard now exposes separate candidate/provider-observed counts, candidate import, discovery enablement, per-run budget and priority origins. Public registration remains user-only; first registration does not receive an administrator role.
+- Added a same-origin API test confirming the configured apex `Origin` is accepted. This is an application-level check only, not a successful external browser/Cloudflare search.
+- Updated CI's restored database migration assertion to `0008`.
+
+## 403 finding and remaining acceptance limits
+
+- The retained failed request was an anonymous scripted POST without an `Origin` header. FareWander allows a missing origin; a present origin must exactly match production `PUBLIC_ORIGIN`, confirmed as `https://farewander.net`. `/api/search` is not protected by login CSRF.
+- Nginx access logs and application logs contain no matching 403; no Frontier call was recorded. The rejection occurred upstream of the origin, but exact attribution between Cloudflare and another edge rule is unknown because the failed response/Ray ID was not retained. No access-control setting was changed and no retry was made.
+- No permitted route-candidate dataset is installed in production yet. Candidate nationwide coverage requires operator-supplied schedule data or route pairs. Scanning remains disabled and budget zero until the owner imports data and explicitly enables it.
+- End-to-end acceptance for DFW-to-Anywhere, DFW–LAS round trip, mixed GoWild/paid return, notifications, and two-adult production pricing remains blocked until the normal website search path is confirmed and a permitted nationwide candidate list is supplied. Existing pipeline behavior has offline tests only; no new production flight request was issued.
+- Discord configuration remains disabled. The secure setup and an explicit warning that test sends a real message are documented in `PRODUCTION.md`.
+
 ## Validation and deployment
 
 - API: 75 passed, 1 skipped; Ruff passed.
@@ -24,7 +40,5 @@ Updated 2026-12-29. GitHub remains the code source of truth. Production rollout 
 
 ## Remaining blocker and next action
 
-- One bounded anonymous scripted `POST /api/search` for two adults, DFW–LAS, 2026-12-30 returned HTTP 403 from `farewander.net`. The response did not identify whether Cloudflare or the application rejected it; no second request was made. The provider was not proven to have run by this attempt.
-- The provider-observed route catalog is currently empty (`GET /api/routes?origin=DFW` returned `complete:false`, no routes). A successful ordinary browser search for an explicit route will seed routes from actual provider observations; unscanned routes remain unknown.
-- Owner action: try a normal search in the website. If it also gets 403, inspect the Cloudflare security event or application response for the exact policy and adjust only that rule if appropriate. No access controls were changed.
-- Production Discord remains disabled until protected owner configuration is supplied. No real-channel test notification was sent.
+- Owner action: perform one ordinary website search. If it returns 403, inspect Cloudflare Security Events using its timestamp and Ray ID, and adjust only the matching rule if warranted. Also supply/import a permitted route candidate list before enabling discovery. No access controls were changed.
+- Production discovery and Discord remain disabled; no real-channel test notification was sent.

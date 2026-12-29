@@ -26,7 +26,9 @@ def test_auth_csrf_wishes_private_and_delete(client):
     assert client.get("/api/wishes").status_code == 401
     headers = register(client)
     with client.app.state.sessions() as db:
-        assert db.scalar(select(User)).password.startswith("scrypt$")
+        user = db.scalar(select(User))
+        assert user.password.startswith("scrypt$")
+        assert user.role == "user"
     cookie = client.cookies.get("fw_session")
     assert token_hash(cookie) != cookie
     assert client.post("/api/wishes", json={"name": "Vegas", "search": {}}).status_code == 403
@@ -95,6 +97,35 @@ def test_observed_route_catalog_is_explicitly_incomplete_and_admin_controllable(
     assert client.patch("/api/admin/routes/route-test", headers=admin,
                         json={"enabled": False}).status_code == 200
     assert client.get("/api/routes?origin=DFW").json()["routes"] == []
+
+
+def test_operator_route_candidates_are_private_admin_input_and_not_confirmed_inventory(client):
+    assert client.post("/api/admin/route-candidates", json={"routes": ["DFW-LAS"]}).status_code == 401
+    admin = {"Authorization": "Bearer test-admin-" + "a" * 32}
+    imported = client.post("/api/admin/route-candidates", headers=admin,
+                           json={"routes": ["dfw-las", "DFW-MCO", "DFW-LAS"]})
+    assert imported.status_code == 200 and imported.json()["accepted"] == 2
+    routes = client.get("/api/routes?origin=DFW").json()
+    assert routes["complete"] is False
+    assert {route["route_kind"] for route in routes["routes"]} == {"candidate"}
+    assert all(route["fresh"] is False for route in routes["routes"])
+    result = client.post("/api/search", json={"origins": ["DFW"], "destinations": []})
+    assert result.status_code == 200 and result.json()["demo"] is True
+    assert result.json()["provider_status"][0]["source"] == "fixture"
+
+
+def test_same_origin_browser_search_passes_public_origin_check(client, monkeypatch):
+    monkeypatch.setenv("PUBLIC_ORIGIN", "https://farewander.net")
+    result = client.post("/api/search", headers={"Origin": "https://farewander.net"}, json={
+        "origins": ["DFW"], "destinations": ["LAS"], "trip_type": "one_way",
+    })
+    assert result.status_code == 200
+    rejected = client.post("/api/search", headers={"Origin": "https://other.invalid"}, json={
+        "origins": ["DFW"], "destinations": ["LAS"], "trip_type": "one_way",
+    })
+    assert rejected.status_code == 403
+    assert rejected.json()["detail"] == "Origin not allowed"
+    assert rejected.headers["x-request-id"]
 
 
 def test_security_headers_origin_and_size(client):

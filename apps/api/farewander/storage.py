@@ -27,6 +27,7 @@ class ObservedRoute(Base):
     __tablename__ = "observed_routes"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     source: Mapped[str] = mapped_column(String(64))
+    route_kind: Mapped[str] = mapped_column(String(24), default="provider_observed", server_default="provider_observed")
     origin: Mapped[str] = mapped_column(String(3), index=True)
     destination: Mapped[str] = mapped_column(String(3), index=True)
     first_seen: Mapped[str] = mapped_column(String(40))

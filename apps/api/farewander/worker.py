@@ -13,11 +13,12 @@ from .delivery import drain_deliveries, queue_for_wish
 from .discord import cipher, drain, schedule, trip_message
 from .history import record_observation, scope_key, trim_history
 from .matching import ranked_trips
-from .models import ZONES, WishInput
+from .models import Search, ZONES, WishInput
 from .notifications import enqueue, preview
 from .runtime_provider import make_provider_pool
-from .storage import (AdminAudit, AlertEvent, DiscordChannel, RuntimeSetting, ScanRun, ScanTask, Session,
-                      Wish, WorkerState, make_database)
+from .route_catalog import record_observations
+from .storage import (AdminAudit, AlertEvent, DiscordChannel, ObservedRoute, RuntimeSetting, ScanRun,
+                      ScanTask, Session, Wish, WorkerState, make_database)
 
 
 def blocking_redis_client(url):
@@ -25,9 +26,109 @@ def blocking_redis_client(url):
     return redis.Redis.from_url(url, socket_connect_timeout=0.3, socket_timeout=35) if url else None
 
 
+def scan_route_candidates(db, pool, schedule_config, now, history_days):
+    """Run a small rotating candidate queue only after explicit owner enablement."""
+    if not schedule_config.get("discovery_enabled", False) or pool.demo:
+        return 0
+    budget = min(6, max(0, int(schedule_config.get("discovery_budget_per_run", 0))))
+    if not budget:
+        return 0
+    source = next((item for item in pool.sources if not item.capabilities.demo
+                   and hasattr(item.adapter, "search")), None)
+    if source is None or pool._blocked(source):
+        return 0
+    adapter = source.adapter
+    pending = list(db.scalars(select(ScanTask).where(
+        ScanTask.source == adapter.name, ScanTask.state == "queued"
+    ).order_by(ScanTask.updated_at, ScanTask.id).limit(budget)))
+    if not pending:
+        candidates_query = select(ObservedRoute).where(
+            ObservedRoute.enabled.is_(True), ObservedRoute.route_kind == "candidate")
+        preferred = schedule_config.get("discovery_origins", [])
+        if preferred:
+            priorities = case(*[(ObservedRoute.origin == code, index)
+                                for index, code in enumerate(preferred)], else_=len(preferred))
+            candidates_query = candidates_query.order_by(priorities, ObservedRoute.observations.desc(),
+                                                          ObservedRoute.id)
+        else:
+            candidates_query = candidates_query.order_by(ObservedRoute.observations.desc(),
+                                                          ObservedRoute.last_seen.desc(), ObservedRoute.id)
+        count = db.scalar(select(func.count(ObservedRoute.id)).where(
+            ObservedRoute.enabled.is_(True), ObservedRoute.route_kind == "candidate")) or 0
+        if not count:
+            return 0
+        cursor = db.get(RuntimeSetting, "discovery_cursor", with_for_update=True)
+        state = cursor.value if cursor else {"offset": 0, "day_offset": 0}
+        offset = int(state.get("offset", 0)) % count
+        day_offset = int(state.get("day_offset", 0)) % 14
+        rows = list(db.scalars(candidates_query.offset(offset).limit(budget)))
+        if len(rows) < budget and count > len(rows):
+            rows += list(db.scalars(candidates_query.limit(budget - len(rows))))
+        next_offset = 0 if offset + len(rows) >= count else offset + len(rows)
+        next_day = (day_offset + 1) % 14
+        if cursor is None:
+            cursor = RuntimeSetting(key="discovery_cursor", value={}, updated_at=now.isoformat())
+            db.add(cursor)
+        cursor.value = {"offset": next_offset, "day_offset": next_day}
+        cursor.updated_at = now.isoformat()
+        travel_date = now.date() + timedelta(days=day_offset + 1)
+        party = min(9, max(1, int(schedule_config.get("discovery_party", 2))))
+        stamp = now.isoformat()
+        for route in rows:
+            ident = sha256(f"{adapter.name}:{route.origin}:{route.destination}:{travel_date}:{party}".encode()).hexdigest()
+            task = db.get(ScanTask, ident, with_for_update=True)
+            if task is None:
+                task = ScanTask(id=ident, source=adapter.name, origin=route.origin,
+                                destination=route.destination, travel_date=travel_date.isoformat(),
+                                party=party, state="queued", updated_at=stamp)
+                db.add(task)
+            elif task.last_checked_at is None or datetime.fromisoformat(task.last_checked_at) < now - timedelta(hours=12):
+                task.state, task.updated_at = "queued", stamp
+            else:
+                continue
+            pending.append(task)
+        db.commit()
+    checked = 0
+    for task in pending[:budget]:
+        query = Search(origins=[task.origin], destinations=[task.destination],
+                       start_date=datetime.fromisoformat(task.travel_date).date(),
+                       end_date=datetime.fromisoformat(task.travel_date).date(), trip_type="one_way",
+                       party=task.party, fare_mode="mixed", min_stay_hours=0)
+        observations, _ = pool.observe(query, demo=False)
+        now_check = datetime.now(UTC)
+        if not observations:
+            if source.last_failure_code == "budget_exhausted":
+                task.state, task.updated_at = "queued", now_check.isoformat()
+                db.commit()
+                break
+            task.state, task.last_checked_at = "provider_unavailable", now_check.isoformat()
+            task.updated_at = now_check.isoformat()
+            db.commit()
+            if source.access_blocked or source.retry_at > time.monotonic():
+                break
+            continue
+        match = any(segment.origin == task.origin and segment.destination == task.destination and
+                    segment.departure.astimezone(ZoneInfo(ZONES.get(task.origin, "UTC"))).date() ==
+                    datetime.fromisoformat(task.travel_date).date()
+                    for observation in observations for quote in observation.quotes for segment in quote.segments)
+        task.state = ("cached" if all(observation.cached for observation in observations) else
+                      "observed" if match else
+                      "empty" if all(observation.complete for observation in observations) else "checked_partial")
+        task.last_checked_at, task.updated_at = now_check.isoformat(), now_check.isoformat()
+        for observation in observations:
+            record_observations(db, [observation])
+            record_observation(db, query, observation)
+        checked += 1
+        if checked % 4 == 0:
+            trim_history(db, now_check, history_days)
+        db.commit()
+    return checked
+
+
 def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, history_days=30):
     now = now or datetime.now(UTC)
     scanned = queued = 0
+    discovery_scanned = 0
     with sessions() as db:
         run = db.get(ScanRun, scan_id, with_for_update=True) if scan_id else None
         if run:
@@ -131,6 +232,7 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
                             schedule(db, channel, now, trip_message(preview(trip)), wish_id=wish.id,
                                      ident=f"{wish.id}:{trip.id}:{trip.total_cents}")
                     queued += queue_for_wish(db, wish, trip, now, channels)
+        discovery_scanned = scan_route_candidates(db, pool, schedule_config, now, history_days)
         trim_history(db, now, history_days)
         sent = drain(db, now) if channels.get("discord", False) else 0
         sent += drain_deliveries(db, now)
@@ -142,7 +244,8 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
         db.execute(delete(ScanRun).where(ScanRun.requested_at < (now - timedelta(days=30)).isoformat()))
         db.commit()
     return {"event": "scheduled_scan", "demo": pool.demo if pool else True,
-            "scanned": scanned, "queued": queued, "sent": sent}
+            "scanned": scanned, "discovery_scanned": discovery_scanned,
+            "queued": queued, "sent": sent}
 
 
 def main():

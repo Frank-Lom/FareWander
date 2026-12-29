@@ -4,7 +4,9 @@ from cryptography.fernet import Fernet
 from sqlalchemy import select
 
 from farewander.delivery import drain_deliveries
-from farewander.storage import AdminAudit, DeliveryJob, ProviderConfig, PushSubscription, ScanRun, User
+from farewander.provider_pool import Observation
+from farewander.storage import (AdminAudit, DeliveryJob, ObservedRoute, ProviderConfig,
+                                PushSubscription, RuntimeSetting, ScanRun, ScanTask, User)
 from farewander.worker import run_once
 
 
@@ -115,6 +117,63 @@ def test_private_worker_consumes_admin_scan_request_and_records_health(client):
         assert scan.finished_at and scan.scanned == 0
         assert db.scalar(select(ScanRun).where(ScanRun.status == "succeeded"))
         assert db.get(AdminAudit, "old-audit-row") is None
+
+
+def test_operator_discovery_queue_runs_without_users_and_rotates_candidates(client):
+    from types import SimpleNamespace
+
+    class Adapter:
+        name = "mock_live_provider"
+
+        def search(self, query):
+            raise AssertionError("ProviderPool mock should return a bounded observation")
+
+    class Pool:
+        demo = False
+
+        def __init__(self):
+            self.calls = []
+            self.sources = [SimpleNamespace(adapter=Adapter(),
+                                            capabilities=SimpleNamespace(demo=False),
+                                            access_blocked=False, retry_at=0,
+                                            last_failure_code=None)]
+
+        def _blocked(self, source):
+            return False
+
+        def observe(self, query, *, demo):
+            self.calls.append(query)
+            stamp = datetime.now(UTC).isoformat()
+            return [Observation("mock_live_provider", stamp, stamp, [], False, False)], []
+
+    pool = Pool()
+    with client.app.state.sessions() as db:
+        for destination in ("LAS", "MCO", "DEN", "DTW", "SRQ"):
+            db.add(ObservedRoute(id=f"candidate-{destination}", source="operator_supplied",
+                                 route_kind="candidate", origin="DFW", destination=destination,
+                                 first_seen="2026-12-29T00:00:00+00:00",
+                                 last_seen="2026-12-29T00:00:00+00:00", observations=0, enabled=True))
+        db.add(RuntimeSetting(key="schedule", value={"interval_seconds": 43200,
+            "max_wishes_per_run": 30, "history_days": 30, "audit_days": 90,
+            "discovery_enabled": True, "discovery_budget_per_run": 2,
+            "discovery_origins": ["DFW"]}, updated_at="2026-12-29T00:00:00+00:00"))
+        db.commit()
+
+    first = run_once(client.app.state.sessions, now=datetime(2026, 12, 29, tzinfo=UTC), pool=pool)
+    with client.app.state.sessions() as db:
+        first_tasks = set(db.scalars(select(ScanTask.destination)).all())
+        assert len(first_tasks) == 2
+        assert all(task.state == "checked_partial" for task in db.scalars(select(ScanTask)))
+        assert db.scalar(select(User.id)) is None
+    second = run_once(client.app.state.sessions, now=datetime(2026, 12, 29, 12, tzinfo=UTC), pool=pool)
+    with client.app.state.sessions() as db:
+        destinations = set(db.scalars(select(ScanTask.destination)).all())
+        assert len(destinations) == 4
+        assert first_tasks < destinations
+        assert len({query.start_date for query in pool.calls}) == 2
+    assert first["scanned"] == second["scanned"] == 0
+    assert first["discovery_scanned"] == second["discovery_scanned"] == 2
+    assert len(pool.calls) == 4
 
 
 def test_email_delivery_is_opt_in_deduplicated_and_testable_without_network(client, monkeypatch, tmp_path):

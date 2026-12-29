@@ -30,6 +30,19 @@ test('demo discovery, detail, budget, empty state and accessibility', async ({ p
   expect(errors).toEqual([]);
 });
 
+test('normal browser search sends the configured same-origin request', async ({ page }) => {
+  const searchOrigins: string[] = [];
+  page.on('request', request => {
+    if (request.url().includes('/api/search') && request.method() === 'POST') {
+      searchOrigins.push(request.headers().origin || '');
+    }
+  });
+  await page.goto('/discover');
+  await expect(page.locator('.trip-card').first()).toBeVisible();
+  expect(searchOrigins.length).toBeGreaterThan(0);
+  expect(searchOrigins.every(origin => origin === new URL(page.url()).origin)).toBeTruthy();
+});
+
 test('account, saved dream trips and protected diagnostics', async ({ page }) => {
   await page.goto('/wishes');
   await page.getByRole('button', { name: 'Sign in / create account' }).click();

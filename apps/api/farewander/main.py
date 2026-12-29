@@ -20,7 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from .cache import SearchCache
 from .history import history_for
 from .admin import (PROVIDER_CAPABILITIES, ChannelFlagsUpdate, FlagsUpdate, NotificationPreferencesInput,
-                    ProviderInput, PushSubscriptionInput, RouteCatalogUpdate, ScheduleUpdate, UserUpdate,
+                    ProviderInput, PushSubscriptionInput, RouteCandidateBatch, RouteCatalogUpdate, ScheduleUpdate, UserUpdate,
                     encrypt_provider_credential, provider_public, runtime_channel_ready, secret_cipher)
 from .discord import DiscordSettings, cipher, protect, schedule
 from .delivery import email_ready, push_ready
@@ -29,7 +29,7 @@ from .matching import ranked_trips
 from .models import AIRPORTS, AccountPreferences, Search, SearchResponse, WishInput
 from .notifications import preview
 from .runtime_provider import make_provider_pool
-from .route_catalog import record_observations, routes_for_origins
+from .route_catalog import record_candidates, record_observations, routes_for_origins
 from .security import Credentials, password_hash, password_valid, token_hash
 from .storage import (AccountPreference, AdminAudit, AlertEvent, DeliveryJob, DiscordChannel, DiscordJob, FareChange, FareObservation,
                       NotificationPreference, ObservedRoute, ProviderConfig, PushSubscription, RuntimeSetting, ScanRun, ScanTask,
@@ -62,7 +62,13 @@ def create_app(database_url=None):
             origin = request.headers.get("origin")
             allowed = os.getenv("PUBLIC_ORIGIN", "http://127.0.0.1:3180").rstrip("/")
             if origin and origin != allowed:
-                return JSONResponse({"detail": "Origin not allowed"}, status_code=403)
+                request_id = secrets.token_hex(8)
+                logger.info(json.dumps({"event": "request_rejected", "request_id": request_id,
+                                        "method": request.method, "path": request.url.path,
+                                        "reason": "origin_mismatch"}))
+                return JSONResponse({"detail": "Origin not allowed", "request_id": request_id},
+                                    status_code=403, headers={"X-Request-ID": request_id,
+                                                              "Cache-Control": "no-store"})
             try:
                 if int(request.headers.get("content-length", "0")) > 65536:
                     return JSONResponse({"detail": "Request too large"}, status_code=413)
@@ -98,6 +104,7 @@ def create_app(database_url=None):
         response.headers.update({"X-Request-ID": request_id, "X-Content-Type-Options": "nosniff",
                                  "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
         logger.info(json.dumps({"event": "request", "request_id": request_id,
+                                "method": request.method, "path": request.url.path,
                                 "status": response.status_code, "duration_ms": round((time.monotonic() - started) * 1000)}))
         return response
 
@@ -177,11 +184,13 @@ def create_app(database_url=None):
             select(ObservedRoute).where(ObservedRoute.enabled.is_(True))
             .order_by(ObservedRoute.observations.desc(), ObservedRoute.last_seen.desc()).limit(200)))
         now = datetime.now(UTC)
-        return {"complete": False, "source": "provider_observed_routes",
+        return {"complete": False, "source": "operator_candidates_and_provider_observations",
                 "routes": [{"id": row.id, "origin": row.origin, "destination": row.destination,
-                            "source": row.source, "first_seen": row.first_seen, "last_seen": row.last_seen,
+                            "source": row.source, "route_kind": row.route_kind,
+                            "first_seen": row.first_seen, "last_seen": row.last_seen,
                             "observations": row.observations,
-                            "fresh": now - datetime.fromisoformat(row.last_seen) <= timedelta(days=30)}
+                            "fresh": row.route_kind == "provider_observed" and
+                            now - datetime.fromisoformat(row.last_seen) <= timedelta(days=30)}
                            for row in rows]}
 
     @app.get("/api/account/preferences")
@@ -208,7 +217,7 @@ def create_app(database_url=None):
                 observed = routes_for_origins(db, query.origins)
             destinations = list(dict.fromkeys(row.destination for row in observed))
             if not destinations:
-                raise HTTPException(503, "No recently provider-observed routes are cataloged for this origin yet. Choose one or more destinations; route coverage is not exhaustive.")
+                raise HTTPException(503, "No operator route candidates or recent provider-observed routes are cataloged for this origin yet. Route coverage is not exhaustive.")
             query = query.model_copy(update={"destinations": destinations})
         key = app.state.providers.key(query)
         cached = app.state.cache.get(key)
@@ -590,8 +599,10 @@ def create_app(database_url=None):
     @app.get("/api/admin/dashboard", dependencies=[Depends(admin)])
     def admin_dashboard(db=Depends(db_session)):
         schedule_row = db.get(RuntimeSetting, "schedule")
-        schedule_data = schedule_row.value if schedule_row else {
-            "interval_seconds": 43200, "max_wishes_per_run": 30, "history_days": 30, "audit_days": 90}
+        schedule_data = {"interval_seconds": 43200, "max_wishes_per_run": 30,
+                         "history_days": 30, "audit_days": 90, "discovery_enabled": False,
+                         "discovery_budget_per_run": 0, "discovery_origins": [],
+                         **(schedule_row.value if schedule_row else {})}
         flag_row = db.get(RuntimeSetting, "flags")
         flags = flag_row.value if flag_row else {"maintenance": False, "calendar_enabled": True}
         channels_row = db.get(RuntimeSetting, "notification_channels")
@@ -611,6 +622,10 @@ def create_app(database_url=None):
                   "delivery_pending": db.scalar(select(func.count(DeliveryJob.id)).where(DeliveryJob.status == "pending")),
                   "delivery_failed": db.scalar(select(func.count(DeliveryJob.id)).where(DeliveryJob.status == "failed")),
                   "observed_routes": db.scalar(select(func.count(ObservedRoute.id)).where(ObservedRoute.enabled.is_(True)))}
+        counts["candidate_routes"] = db.scalar(select(func.count(ObservedRoute.id)).where(
+            ObservedRoute.enabled.is_(True), ObservedRoute.route_kind == "candidate"))
+        counts["provider_observed_routes"] = db.scalar(select(func.count(ObservedRoute.id)).where(
+            ObservedRoute.enabled.is_(True), ObservedRoute.route_kind == "provider_observed"))
         try:
             if engine.dialect.name == "postgresql":
                 counts["database_bytes"] = db.scalar(select(func.pg_database_size(func.current_database())))
@@ -660,7 +675,8 @@ def create_app(database_url=None):
                            "queued": run.queued, "sent": run.sent, "error_type": run.error_type}
                           for run in runs],
             "route_catalog": [{"id": row.id, "origin": row.origin, "destination": row.destination,
-                               "source": row.source, "last_seen": row.last_seen,
+                               "source": row.source, "route_kind": row.route_kind,
+                               "last_seen": row.last_seen,
                                "observations": row.observations, "enabled": row.enabled}
                               for row in db.scalars(select(ObservedRoute).order_by(
                                   ObservedRoute.last_seen.desc()).limit(100))],
@@ -761,7 +777,16 @@ def create_app(database_url=None):
               {"source": route.source, "enabled": route.enabled})
         db.commit()
         return {"id": route.id, "origin": route.origin, "destination": route.destination,
-                "enabled": route.enabled}
+                "route_kind": route.route_kind, "enabled": route.enabled}
+
+    @app.post("/api/admin/route-candidates", dependencies=[Depends(admin)])
+    def import_route_candidates(batch: RouteCandidateBatch, db=Depends(db_session)):
+        pairs = [(route[:3], route[4:]) for route in batch.routes]
+        added = record_candidates(db, pairs)
+        audit(db, "route.candidates.imported", "operator-supplied", {"routes": added})
+        db.commit()
+        return {"accepted": added, "route_kind": "candidate",
+                "note": "Candidate routes are not confirmed operating service or fare availability."}
 
     @app.put("/api/admin/schedule", dependencies=[Depends(admin)])
     def update_schedule(settings: ScheduleUpdate, db=Depends(db_session)):
