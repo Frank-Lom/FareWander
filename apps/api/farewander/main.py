@@ -53,6 +53,14 @@ def create_app(database_url=None):
     app.state.flags = {"maintenance": False, "calendar_enabled": True}
     buckets, rate_lock = OrderedDict(), Lock()
 
+    def wake_delivery_worker():
+        try:
+            if app.state.cache.redis:
+                app.state.cache.redis.rpush("farewander:notification:requests", "deliver")
+        except Exception:
+            # The worker also checks pending jobs on a short polling interval.
+            pass
+
     @app.middleware("http")
     async def controls(request: Request, call_next):
         started = time.monotonic()
@@ -187,8 +195,22 @@ def create_app(database_url=None):
         return {"status": "ready", "mode": "demo" if app.state.demo else "provider_observed"}
 
     @app.get("/api/airports")
-    def airports():
-        return {"airports": AIRPORTS, "note": "Airport presets only; provider coverage varies by airport and date."}
+    def airports(db=Depends(db_session)):
+        routes = db.scalars(select(ObservedRoute).where(ObservedRoute.enabled.is_(True))).all()
+        related_by_airport = {}
+        for route in routes:
+            related_by_airport.setdefault(route.origin, []).append(route)
+            related_by_airport.setdefault(route.destination, []).append(route)
+        entries = []
+        for airport in AIRPORTS:
+            related = related_by_airport.get(airport.code, [])
+            observed = any(row.route_kind == "provider_observed" for row in related)
+            candidate = any(row.route_kind == "candidate" for row in related)
+            entries.append({"code": airport.code, "city": airport.city, "timezone": airport.timezone,
+                            "service_status": "provider_observed" if observed else
+                            "candidate_route" if candidate else "no_route_candidate"})
+        return {"airports": entries,
+                "note": "Route observations and historical candidates are not a current schedule or inventory guarantee."}
 
     @app.get("/api/routes")
     def route_catalog(origin: str | None = None, db=Depends(db_session)):
@@ -384,7 +406,22 @@ def create_app(database_url=None):
     def list_wishes(session=Depends(current_user), db=Depends(db_session)):
         wishes = db.scalars(select(Wish).where(Wish.user_id == session.user_id).order_by(Wish.created_at)).all()
         mode = "demo" if app.state.demo else "provider_observed"
-        return {"wishes": [{"id": w.id, **w.payload, "created_at": w.created_at} for w in wishes], "mode": mode}
+        worker = db.get(WorkerState, "main")
+        result = []
+        for wish in wishes:
+            snapshot = history_for(db, WishInput.model_validate(wish.payload).search)
+            observed = snapshot["observations"]
+            result.append({"id": wish.id, **wish.payload, "created_at": wish.created_at,
+                           "last_scan_at": max((row["checked_at"] for row in observed), default=None),
+                           "matching_observations": sum(row["available"] for row in observed),
+                           "next_scan_at": worker.next_scan_at if worker else None})
+        return {"wishes": result, "mode": mode}
+
+    @app.post("/api/account/fare-observations/preview")
+    def preview_fare_observation(payload: FareModelInput, session=Depends(current_user)):
+        normalized = normalize_fare_model(payload)
+        return {**normalized, "provider_verified": False,
+                "provenance": "user_submitted_preview", "stored": False}
 
     @app.post("/api/account/fare-observations", status_code=201)
     def import_fare_observation(payload: FareModelInput, session=Depends(current_user), db=Depends(db_session)):
@@ -431,12 +468,21 @@ def create_app(database_url=None):
     @app.post("/api/wishes", status_code=201)
     def save_wish(payload: WishInput, session=Depends(current_user), db=Depends(db_session)):
         validate_discord_targets(payload, session.user_id, db)
+        normalized = payload.model_dump(mode="json")
+        existing = db.scalars(select(Wish).where(Wish.user_id == session.user_id)).all()
+        for wish in existing:
+            if (wish.payload.get("search") == normalized["search"]
+                    and wish.payload.get("watch_mode", "fixed") == normalized["watch_mode"]
+                    and wish.payload.get("rolling_days", 14) == normalized["rolling_days"]):
+                return {"id": wish.id, **wish.payload, "duplicate": True,
+                        "mode": "demo" if app.state.demo else "provider_observed"}
         if db.scalar(select(func.count(Wish.id)).where(Wish.user_id == session.user_id)) >= 30:
             raise HTTPException(409, "Maximum 30 wishes per account")
-        wish = Wish(id=uuid4().hex, user_id=session.user_id, payload=payload.model_dump(mode="json"))
+        wish = Wish(id=uuid4().hex, user_id=session.user_id, payload=normalized)
         db.add(wish)
         db.commit()
-        return {"id": wish.id, **wish.payload, "mode": "demo" if app.state.demo else "provider_observed"}
+        return {"id": wish.id, **wish.payload, "duplicate": False,
+                "mode": "demo" if app.state.demo else "provider_observed"}
 
     def owned(wish_id, session, db):
         wish = db.get(Wish, wish_id)
@@ -527,8 +573,11 @@ def create_app(database_url=None):
         if payload.enabled is not None:
             endpoint.enabled = payload.enabled
             if not endpoint.enabled:
-                db.execute(delete(DiscordJob).where(DiscordJob.webhook_id == endpoint.id,
-                                                     DiscordJob.state == "pending"))
+                now = datetime.now(UTC).isoformat()
+                for job in db.scalars(select(DiscordJob).where(
+                        DiscordJob.webhook_id == endpoint.id, DiscordJob.state == "pending")):
+                    job.state, job.failure_code = "cancelled", "webhook_disabled"
+                    job.updated_at = job.completed_at = now
         if payload.cooldown_minutes is not None:
             endpoint.cooldown_minutes = payload.cooldown_minutes
         if payload.webhook is not None:
@@ -546,7 +595,12 @@ def create_app(database_url=None):
         endpoint = db.get(DiscordWebhook, webhook_id, with_for_update=True)
         if not endpoint or endpoint.user_id != session.user_id:
             raise HTTPException(404, "Discord webhook not found")
-        db.execute(delete(DiscordJob).where(DiscordJob.webhook_id == endpoint.id))
+        now = datetime.now(UTC).isoformat()
+        for job in db.scalars(select(DiscordJob).where(DiscordJob.webhook_id == endpoint.id)):
+            if job.state in ("pending", "sending", "claimed"):
+                job.state, job.failure_code = "cancelled", "webhook_deleted"
+                job.updated_at = job.completed_at = now
+            job.webhook_id = None
         for wish in db.scalars(select(Wish).where(Wish.user_id == session.user_id)):
             payload = WishInput.model_validate(wish.payload)
             selected = [item for item in payload.alerts.discord_webhook_ids if item != endpoint.id]
@@ -565,9 +619,12 @@ def create_app(database_url=None):
         if not endpoint.enabled or not (global_row and global_row.value.get("discord")) \
                 or not runtime_channel_ready("discord"):
             raise HTTPException(409, "Discord delivery is not enabled by the operator")
-        if not schedule_webhook(db, endpoint, datetime.now(UTC), "FareWander TEST · Explicit user-requested Discord test."):
+        job_id = schedule_webhook(db, endpoint, datetime.now(UTC),
+                                  "FareWander TEST · Explicit user-requested Discord test.")
+        if not job_id:
             raise HTTPException(429, "Wait at least one minute between test notifications")
-        return {"status": "queued"}
+        wake_delivery_worker()
+        return {"status": "queued", "job_id": job_id}
 
     @app.get("/api/notification-preferences")
     def notification_preferences(session=Depends(current_user), db=Depends(db_session)):
@@ -650,12 +707,15 @@ def create_app(database_url=None):
                           .order_by(DeliveryJob.created_at.desc()).limit(30)).all()
         discord_rows = db.scalars(select(DiscordJob).where(DiscordJob.user_id == session.user_id)
                                   .order_by(DiscordJob.created.desc()).limit(30)).all()
-        return {"items": [{"channel": row.channel, "status": row.status,
-                           "created_at": row.created_at, "failure_code": row.failure_code}
+        return {"items": [{"id": row.id, "channel": row.channel, "status": row.status,
+                           "created_at": row.created_at, "updated_at": row.created_at,
+                           "completed_at": None, "failure_code": row.failure_code}
                           for row in rows] +
-                         [{"channel": "discord", "status": row.state,
+                         [{"id": row.id, "channel": "discord",
+                           "status": "queued" if row.state == "pending" else row.state,
                            "created_at": datetime.fromtimestamp(row.created, UTC).isoformat(),
-                           "failure_code": None} for row in discord_rows]}
+                           "updated_at": row.updated_at, "completed_at": row.completed_at,
+                           "failure_code": row.failure_code} for row in discord_rows]}
 
     @app.post("/api/notifications/{channel}/test", status_code=202)
     def test_notification(channel: str, session=Depends(current_user), db=Depends(db_session)):
@@ -676,18 +736,8 @@ def create_app(database_url=None):
                            event_key=ident, subject="FareWander demo notification test",
                            content="FareWander DEMO notification test. This is synthetic and not a fare.",
                            created_at=now.isoformat(), status="pending"))
-        pending_scan = db.scalar(select(ScanRun.id).where(ScanRun.status.in_(["queued", "running"]))
-                                 .order_by(ScanRun.requested_at).limit(1))
-        if pending_scan is None:
-            scan_id = uuid4().hex
-            db.add(ScanRun(id=scan_id, origin="manual", status="queued", requested_at=now.isoformat(),
-                           scanned=0, queued=1, sent=0))
         db.commit()
-        try:
-            if app.state.cache.redis:
-                app.state.cache.redis.rpush("farewander:scan:requests", "notification")
-        except Exception:
-            pass
+        wake_delivery_worker()
         return {"status": "queued"}
 
     @app.put("/api/discord", status_code=204)
@@ -728,9 +778,11 @@ def create_app(database_url=None):
         channel = db.get(DiscordChannel, session.user_id, with_for_update=True)
         if not channel:
             raise HTTPException(404, "Configure a Discord webhook first")
-        if not schedule(db, channel, datetime.now(UTC), "FareWander TEST · Discord notification test."):
+        job_id = schedule(db, channel, datetime.now(UTC), "FareWander TEST · Discord notification test.")
+        if not job_id:
             raise HTTPException(429, "Wait at least one minute between test notifications")
-        return {"status": "queued"}
+        wake_delivery_worker()
+        return {"status": "queued", "job_id": job_id}
 
     @app.delete("/api/account", status_code=204)
     def delete_account(response: Response, session=Depends(current_user), db=Depends(db_session)):
@@ -957,7 +1009,9 @@ def create_app(database_url=None):
                  "created_at": item.created_at, "failure_code": item.failure_code}
                 for item in deliveries] + [
                 {"id": item.id, "channel": "discord", "status": item.state,
-                 "created_at": datetime.fromtimestamp(item.created, UTC).isoformat(), "failure_code": None}
+                 "created_at": datetime.fromtimestamp(item.created, UTC).isoformat(),
+                 "updated_at": item.updated_at, "completed_at": item.completed_at,
+                 "failure_code": item.failure_code}
                 for item in discord_deliveries],
             "counts": counts,
             "flags": flags,

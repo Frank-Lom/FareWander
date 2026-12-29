@@ -3,79 +3,126 @@
 import { FormEvent, useEffect, useState } from 'react';
 
 type Webhook = { id: string; name: string; enabled: boolean; status: string; cooldown_minutes: number };
+type Delivery = { id: string; channel: string; status: string; created_at: string; updated_at?: string | null;
+  completed_at?: string | null; failure_code: string | null };
 type Status = { enabled: boolean; delivery_available: boolean; webhooks: Webhook[] };
-type RequestApi = (path: string, init?: RequestInit) => Promise<unknown>;
+type RequestApi = (path: string, init?: RequestInit) => Promise<any>;
 
-export default function DiscordSettings({ api, csrf, onChange }: { api: RequestApi; csrf: string; onChange?: (items: Webhook[]) => void }) {
+function wait(ms: number) { return new Promise(resolve => window.setTimeout(resolve, ms)); }
+function finalState(value: string) { return ['delivered', 'failed', 'expired', 'cancelled'].includes(value); }
+
+export default function DiscordSettings({ api, csrf, onChange }: {
+  api: RequestApi; csrf: string; onChange?: (items: Webhook[]) => void;
+}) {
   const [state, setState] = useState<Status | null>(null);
+  const [history, setHistory] = useState<Delivery[]>([]);
   const [name, setName] = useState('');
   const [webhook, setWebhook] = useState('');
   const [cooldown, setCooldown] = useState(30);
+  const [edit, setEdit] = useState<{ id: string; name: string; cooldown: number; webhook: string } | null>(null);
   const [message, setMessage] = useState('');
+  const [testStatus, setTestStatus] = useState('');
   const [busy, setBusy] = useState(false);
 
   async function refresh() {
-    const next = await api('/discord') as Status;
-    setState(next); onChange?.(next.webhooks);
+    const [next, delivery] = await Promise.all([api('/discord'), api('/notifications/history')]);
+    setState(next as Status); setHistory(delivery.items.filter((item: Delivery) => item.channel === 'discord'));
+    onChange?.((next as Status).webhooks);
+    return delivery.items as Delivery[];
   }
 
   useEffect(() => {
     let active = true;
-    api('/discord').then(value => { if (active) { const next = value as Status; setState(next); onChange?.(next.webhooks); } })
-      .catch(() => { if (active) setMessage('Could not load Discord settings.'); });
+    Promise.all([api('/discord'), api('/notifications/history')]).then(([next, delivery]) => {
+      if (!active) return;
+      setState(next as Status);
+      setHistory(delivery.items.filter((item: Delivery) => item.channel === 'discord'));
+      onChange?.((next as Status).webhooks);
+    }).catch(() => { if (active) setMessage('Could not load Discord settings.'); });
     return () => { active = false; };
   }, [api, onChange]);
 
   async function add(event: FormEvent) {
-    event.preventDefault(); setBusy(true); setMessage('');
+    event.preventDefault(); if (busy) return;
+    setBusy(true); setMessage('');
     try {
       await api('/discord/webhooks', { method: 'POST', headers: { 'X-CSRF-Token': csrf },
-        body: JSON.stringify({ name, webhook, cooldown_minutes: cooldown }) });
-      setName(''); setWebhook('');
-      setMessage('Private webhook saved. Its URL is encrypted and will not be shown again.');
-      await refresh();
+        body: JSON.stringify({ name: name.trim(), webhook, cooldown_minutes: cooldown }) });
+      setName(''); setWebhook(''); await refresh();
+      setMessage('Webhook saved. Its URL is encrypted and will not be shown again.');
     } catch (error) { setMessage((error as Error).message); }
     finally { setBusy(false); }
   }
 
-  async function update(id: string, input: Partial<Pick<Webhook, 'enabled' | 'cooldown_minutes' | 'name'>>) {
-    setBusy(true); setMessage('');
-    try { await api(`/discord/webhooks/${id}`, { method: 'PATCH', headers: { 'X-CSRF-Token': csrf }, body: JSON.stringify(input) }); await refresh(); }
+  async function update(id: string, input: Record<string, unknown>) {
+    await api(`/discord/webhooks/${id}`, { method: 'PATCH', headers: { 'X-CSRF-Token': csrf },
+      body: JSON.stringify(input) });
+    await refresh();
+  }
+
+  async function test(item: Webhook) {
+    if (busy) return;
+    setBusy(true); setMessage(''); setTestStatus('Queued · waiting for delivery result…');
+    try {
+      const queued = await api(`/discord/webhooks/${item.id}/test`, { method: 'POST',
+        headers: { 'X-CSRF-Token': csrf } });
+      let result: Delivery | undefined;
+      for (let attempt = 0; attempt < 24; attempt += 1) {
+        const items = await refresh();
+        result = items.find((entry: Delivery) => entry.id === queued.job_id);
+        if (result && finalState(result.status)) break;
+        await wait(750);
+      }
+      if (result && finalState(result.status)) {
+        setTestStatus(result.status === 'delivered' ? `Delivered at ${result.completed_at ? new Date(result.completed_at).toLocaleTimeString() : 'now'}.` :
+          `${result.status}: ${result.failure_code || 'No additional detail'}.`);
+      } else setTestStatus('Still queued. This page will refresh its delivery history when you return.');
+    } catch (error) { setTestStatus(`Test could not be queued: ${(error as Error).message}`); }
+    finally { setBusy(false); }
+  }
+
+  async function remove(item: Webhook) {
+    if (!window.confirm(`Delete the private webhook “${item.name}”?`)) return;
+    setBusy(true);
+    try { await api(`/discord/webhooks/${item.id}`, { method: 'DELETE', headers: { 'X-CSRF-Token': csrf } }); await refresh(); }
     catch (error) { setMessage((error as Error).message); }
     finally { setBusy(false); }
   }
 
-  async function run(id: string, mode: 'test' | 'delete') {
-    setBusy(true); setMessage('');
-    try {
-      await api(`/discord/webhooks/${id}${mode === 'test' ? '/test' : ''}`, {
-        method: mode === 'test' ? 'POST' : 'DELETE', headers: { 'X-CSRF-Token': csrf },
-      });
-      setMessage(mode === 'test' ? 'Explicit test queued for this webhook.' : 'Webhook removed.');
-      await refresh();
-    } catch (error) { setMessage((error as Error).message); }
-    finally { setBusy(false); }
-  }
-
-  return <section className="preferences" aria-labelledby="discord-title">
-    <h2 id="discord-title">Discord webhooks</h2>
-    <p>Each webhook is private to this account. Pick webhook destinations per dream trip. External delivery stays off until the administrator enables it.</p>
-    {state?.enabled ? <>
-      <p role="status">{state.delivery_available ? 'Administrator has enabled Discord delivery.' : 'Webhook encryption is ready; system-wide delivery is off.'}</p>
-      {state.webhooks.map(item => <article className="wish-card" key={item.id}>
-        <div className="filter-row"><label>Name<input value={item.name} maxLength={80} onChange={e => setState({ ...state, webhooks: state.webhooks.map(row => row.id === item.id ? { ...row, name: e.target.value } : row) })} onBlur={e => { if (e.target.value.trim()) void update(item.id, { name: e.target.value.trim() }); }} /></label>
-          <label>Cooldown · minutes<input type="number" min="5" max="1440" value={item.cooldown_minutes} onChange={e => setState({ ...state, webhooks: state.webhooks.map(row => row.id === item.id ? { ...row, cooldown_minutes: +e.target.value } : row) })} onBlur={e => void update(item.id, { cooldown_minutes: +e.target.value })} /></label></div>
-        <p>Delivery status: {item.status} · {item.enabled ? 'enabled' : 'disabled'}</p>
-        <div className="wish-actions"><button className="text-button" disabled={busy} onClick={() => void update(item.id, { enabled: !item.enabled })}>{item.enabled ? 'Disable' : 'Enable'}</button>
-          <button className="text-button" disabled={busy || !item.enabled || !state.delivery_available} onClick={() => void run(item.id, 'test')}>Send explicit test</button>
-          <button className="text-button" disabled={busy} onClick={() => void run(item.id, 'delete')}>Remove</button></div>
-      </article>)}
-      <form className="admin-form" onSubmit={add}><label>Webhook name<input value={name} onChange={e => setName(e.target.value)} minLength={1} maxLength={80} required /></label>
-        <label>Discord webhook URL<input type="password" autoComplete="new-password" value={webhook} onChange={e => setWebhook(e.target.value)} required placeholder="https://discord.com/api/webhooks/…" /></label>
-        <label>Cooldown · minutes<input type="number" min="5" max="1440" value={cooldown} onChange={e => setCooldown(+e.target.value)} /></label>
-        <button disabled={busy || state.webhooks.length >= 10 || !name || !webhook}>Add private webhook</button>
+  return <section className="preferences discord-settings" aria-labelledby="discord-title">
+    <span className="eyebrow">PRIVATE DELIVERY</span><h2 id="discord-title">Discord webhooks</h2>
+    <p>Each destination belongs only to your account. Test messages are sent only when you choose Test. External delivery status is controlled by the administrator.</p>
+    {!state ? <p>Loading Discord settings…</p> : !state.enabled ? <p className="channel-state unavailable">Webhook encryption is not installed. Discord delivery is unavailable.</p> : <>
+      <p className={`channel-state ${state.delivery_available ? 'available' : 'unavailable'}`} role="status">
+        {state.delivery_available ? 'Discord delivery is enabled by the administrator.' : 'Discord delivery is currently unavailable.'}
+      </p>
+      <div className="webhook-list">{state.webhooks.map(item => <article className="webhook-card" key={item.id}>
+        <div className="webhook-card-head"><div><span className="tag">PRIVATE WEBHOOK</span><h3>{item.name}</h3></div>
+          <span className={`status-pill ${item.enabled ? 'status-on' : 'status-off'}`}>{item.enabled ? 'Enabled' : 'Disabled'}</span></div>
+        <p>Delivery state: <b>{item.status}</b> · cooldown {item.cooldown_minutes} minutes</p>
+        <div className="wish-actions"><button className="text-button" disabled={busy} onClick={() => setEdit({ id: item.id, name: item.name, cooldown: item.cooldown_minutes, webhook: '' })}>Edit</button>
+          <button className="text-button" disabled={busy} onClick={() => void update(item.id, { enabled: !item.enabled })}>{item.enabled ? 'Disable' : 'Enable'}</button>
+          <button className="text-button" disabled={busy || !item.enabled || !state.delivery_available} onClick={() => void test(item)}>Send explicit test</button>
+          <button className="text-button danger-button" disabled={busy} onClick={() => void remove(item)}>Delete</button></div>
+        {edit?.id === item.id && <form className="webhook-edit" onSubmit={event => { event.preventDefault(); setBusy(true); void update(item.id, { name: edit.name.trim(), cooldown_minutes: edit.cooldown, ...(edit.webhook ? { webhook: edit.webhook } : {}) }).then(() => { setEdit(null); setMessage('Webhook settings updated.'); }).catch(error => setMessage((error as Error).message)).finally(() => setBusy(false)); }}>
+          <label>Name<input value={edit.name} maxLength={80} onChange={event => setEdit({ ...edit, name: event.target.value })} required /></label>
+          <label>Cooldown · minutes<input type="number" min="5" max="1440" value={edit.cooldown} onChange={event => setEdit({ ...edit, cooldown: +event.target.value })} /></label>
+          <label>Replace webhook URL · optional<input type="password" autoComplete="new-password" value={edit.webhook} onChange={event => setEdit({ ...edit, webhook: event.target.value })} placeholder="Leave blank to keep the saved URL" /></label>
+          <div className="wish-actions"><button type="submit" disabled={busy}>Save changes</button><button type="button" className="text-button" onClick={() => setEdit(null)}>Cancel</button></div>
+        </form>}
+      </article>)}</div>
+      <form className="webhook-add" onSubmit={add}><h3>Add a webhook</h3>
+        <div className="watch-form-grid"><label>Name<input value={name} onChange={event => setName(event.target.value)} maxLength={80} required /></label>
+          <label>Webhook URL<input type="password" autoComplete="new-password" value={webhook} onChange={event => setWebhook(event.target.value)} required placeholder="https://discord.com/api/webhooks/…" /></label>
+          <label>Cooldown · minutes<input type="number" min="5" max="1440" value={cooldown} onChange={event => setCooldown(+event.target.value)} /></label></div>
+        <button type="submit" disabled={busy || state.webhooks.length >= 10}>{busy ? 'Working…' : 'Add private webhook'}</button>
       </form>
-    </> : <p>{state ? 'Discord encryption is not installed on this deployment.' : 'Loading Discord settings…'}</p>}
-    {message && <p role="status">{message}</p>}
+      {testStatus && <p className="delivery-result" role="status" aria-live="polite">{testStatus}</p>}
+      {message && <p role="status">{message}</p>}
+      <section className="delivery-history"><h3>Discord delivery history</h3>{history.length ? <ol>{history.slice(0, 20).map(item => <li key={item.id}>
+        <span><b>{item.status === 'queued' ? 'Queued' : item.status}</b>{item.failure_code && ` · ${item.failure_code}`}</span>
+        <small>Queued {new Date(item.created_at).toLocaleString()}{item.completed_at && ` · finished ${new Date(item.completed_at).toLocaleString()}`}</small>
+      </li>)}</ol> : <p>No Discord deliveries yet.</p>}</section>
+    </>}
   </section>;
 }

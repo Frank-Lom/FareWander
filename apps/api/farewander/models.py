@@ -273,6 +273,8 @@ class WishInput(Model):
     name: str = Field(max_length=80)
     search: Search
     alerts: AlertRule = Field(default_factory=AlertRule)
+    watch_mode: Literal["fixed", "rolling"] = "fixed"
+    rolling_days: int = Field(default=14, ge=1, le=31)
 
 
 class SearchResponse(Model):

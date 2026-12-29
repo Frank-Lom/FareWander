@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+from threading import Thread
 from dataclasses import replace
 from hashlib import sha256
 from datetime import UTC, datetime, timedelta
@@ -13,7 +14,7 @@ from sqlalchemy import case, delete, func, select
 from .cache import SearchCache
 from .bts_route_catalog import fetch_bts_candidates, import_bts_candidates
 from .delivery import drain_deliveries, queue_for_wish
-from .discord import cipher, drain, schedule, schedule_webhook, trip_message
+from .discord import cipher, drain, expire_and_trim, schedule, schedule_webhook, trip_message
 from .history import record_observation, scope_key, trim_history
 from .matching import ranked_trips
 from .models import Search, ZONES, WishInput
@@ -403,7 +404,7 @@ def scan_route_candidates(db, pool, schedule_config, now, history_days, provider
 
 def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, history_days=30):
     now = now or datetime.now(UTC)
-    scanned = queued = 0
+    scanned = queued = sent = 0
     discovery_scanned = 0
     with sessions() as db:
         if pool is None:
@@ -480,6 +481,15 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
             parsed = WishInput.model_validate(wish.payload)
             scanned += 1
             query = parsed.search
+            if parsed.watch_mode == "rolling":
+                zone = ZoneInfo(ZONES.get(query.origins[0], "UTC")) if query.origins else ZoneInfo("UTC")
+                rolling_start = now.astimezone(zone).date()
+                shift = rolling_start - query.start_date
+                query = query.model_copy(update={
+                    "start_date": rolling_start,
+                    "end_date": rolling_start + timedelta(days=parsed.rolling_days - 1),
+                    "return_end_date": (query.return_end_date + shift) if query.return_end_date else None,
+                })
             key = query.model_dump_json()
             if key not in matches:
                 adapter = next((source.adapter for source in pool.sources
@@ -580,8 +590,6 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
         discovery_scanned = scan_route_candidates(db, pool, schedule_config, now, history_days,
                                                    provider_enabled, run_budget_units=run_units_left)
         trim_history(db, now, history_days)
-        sent = drain(db, now) if channels.get("discord", False) else 0
-        sent += drain_deliveries(db, now)
         finished = datetime.now(UTC).isoformat()
         if run:
             run.status, run.finished_at = "succeeded", finished
@@ -594,6 +602,41 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
             "queued": queued, "sent": sent}
 
 
+def deliver_notifications_once(sessions, now=None):
+    """Drain notification queues without constructing or running a flight scan."""
+    now = now or datetime.now(UTC)
+    with sessions() as db:
+        channels_row = db.get(RuntimeSetting, "notification_channels")
+        channels = channels_row.value if channels_row else {}
+        if channels.get("discord", False):
+            sent = drain(db, now)
+        else:
+            expire_and_trim(db, now)
+            sent = 0
+        sent += drain_deliveries(db, now)
+        return sent
+
+
+def notification_loop(sessions, redis_url):
+    """Deliver pending notifications promptly, with bounded polling fallback."""
+    queue = blocking_redis_client(redis_url)
+    while True:
+        try:
+            sent = deliver_notifications_once(sessions)
+            if sent:
+                print(json.dumps({"event": "notifications_delivered", "sent": sent}), flush=True)
+        except Exception as exc:
+            print(json.dumps({"event": "notification_delivery_failed",
+                              "error_type": type(exc).__name__}), flush=True)
+        if queue:
+            try:
+                queue.blpop("farewander:notification:requests", timeout=5)
+                continue
+            except redis.RedisError:
+                queue = None
+        time.sleep(5)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true")
@@ -603,6 +646,8 @@ def main():
     cache = SearchCache(redis_url)
     blocking_redis = blocking_redis_client(redis_url)
     pool, _, _ = make_provider_pool(cache)
+    Thread(target=notification_loop, args=(sessions, redis_url),
+           name="farewander-notifications", daemon=True).start()
     failures = 0
     next_scan = time.monotonic()
     while True:

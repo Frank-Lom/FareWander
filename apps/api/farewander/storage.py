@@ -144,6 +144,9 @@ class DiscordJob(Base):
     state: Mapped[str] = mapped_column(String(16), default="pending")
     wish_id: Mapped[str | None] = mapped_column(String(40))
     webhook_id: Mapped[str | None] = mapped_column(ForeignKey("discord_webhooks.id"), index=True)
+    updated_at: Mapped[str | None] = mapped_column(String(40))
+    completed_at: Mapped[str | None] = mapped_column(String(40))
+    failure_code: Mapped[str | None] = mapped_column(String(64))
 
 
 class RuntimeSetting(Base):

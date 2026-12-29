@@ -16,6 +16,10 @@ def test_user_fare_import_preserves_source_and_cannot_claim_inventory(client):
         "observed_at": datetime(2026, 12, 28, tzinfo=timezone.utc).isoformat(),
         "source_note": "User-entered quote from airline checkout",
     }
+    preview = client.post("/api/account/fare-observations/preview", json=payload, headers=headers)
+    assert preview.status_code == 200
+    assert preview.json()["provider_verified"] is False and preview.json()["stored"] is False
+    assert client.get("/api/account/fare-observations").json()["observations"] == []
     created = client.post("/api/account/fare-observations", json=payload, headers=headers)
     assert created.status_code == 201
     result = created.json()

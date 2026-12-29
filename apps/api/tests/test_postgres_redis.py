@@ -18,7 +18,7 @@ def test_postgres_migration_persistence_and_redis(monkeypatch):
     subprocess.run([sys.executable, "-m", "alembic", "check"], check=True, cwd=Path(__file__).parents[1])
     engine, sessions = make_database(url)
     with sessions() as db:
-        assert db.scalar(text("SELECT version_num FROM alembic_version")) == "0012"
+        assert db.scalar(text("SELECT version_num FROM alembic_version")) == "0013"
         task_columns = {
             row.column_name: row.character_maximum_length
             for row in db.execute(

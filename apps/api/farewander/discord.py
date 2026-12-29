@@ -2,14 +2,17 @@
 import json
 import os
 import re
+import socket
+import ssl
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 
 from cryptography.fernet import Fernet, InvalidToken
 from pydantic import BaseModel, Field, SecretStr
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, or_, select, update
 
 from .models import WishInput
 from .notifications import is_quiet
@@ -62,15 +65,26 @@ class NoRedirect(HTTPRedirectHandler):
 
 def send_message(url, content):
     if not WEBHOOK.fullmatch(url):
-        return False
+        return False, "webhook_invalid"
     request = Request(url + "?wait=true", method="POST", headers={"Content-Type": "application/json"},
                       data=json.dumps({"content": content, "allowed_mentions": {"parse": []}}).encode())
     try:
         with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=5) as response:
-            return 200 <= response.status < 300
-    except (URLError, OSError, ValueError):
-        # Exceptions can contain the webhook token. Expose only the outcome.
-        return False
+            return (True, None) if 200 <= response.status < 300 else (False, f"discord_http_{response.status}")
+    except HTTPError as exc:
+        # Do not retain the body or URL; both may contain private webhook data.
+        return False, "discord_rate_limited" if exc.code == 429 else f"discord_http_{exc.code}"
+    except URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, socket.gaierror):
+            return False, "dns_resolution_failed"
+        if isinstance(reason, ssl.SSLError):
+            return False, "tls_failure"
+        if isinstance(reason, TimeoutError):
+            return False, "delivery_timeout"
+        return False, "network_failure"
+    except (OSError, ValueError):
+        return False, "network_failure"
 
 
 def schedule(db, channel, now, content, *, wish_id=None, ident=None):
@@ -89,12 +103,12 @@ def schedule(db, channel, now, content, *, wish_id=None, ident=None):
             return False
     job_id = ident or uuid4().hex
     if db.get(DiscordJob, job_id):
-        return False
+        return None
     channel.status = "queued"
     db.add(DiscordJob(id=job_id, user_id=channel.user_id, wish_id=wish_id,
-                      content=content, created=timestamp))
+                      content=content, created=timestamp, updated_at=now.isoformat()))
     db.commit()
-    return True
+    return job_id
 
 
 def schedule_webhook(db, endpoint, now, content, *, wish_id=None, ident=None):
@@ -113,12 +127,13 @@ def schedule_webhook(db, endpoint, now, content, *, wish_id=None, ident=None):
             return False
     job_id = ident or uuid4().hex
     if db.get(DiscordJob, job_id):
-        return False
+        return None
     endpoint.status = "queued"
     db.add(DiscordJob(id=job_id, user_id=endpoint.user_id, content=content,
-                      created=timestamp, wish_id=wish_id, webhook_id=endpoint.id))
+                      created=timestamp, wish_id=wish_id, webhook_id=endpoint.id,
+                      updated_at=now.isoformat()))
     db.commit()
-    return True
+    return job_id
 
 
 def trip_message(payload):
@@ -137,13 +152,35 @@ def trip_message(payload):
     )
 
 
+def expire_and_trim(db, now):
+    timestamp = int(now.timestamp())
+    stamp = now.isoformat()
+    db.execute(update(DiscordJob).where(
+        DiscordJob.state == "pending", DiscordJob.created < timestamp - 7200
+    ).values(state="expired", failure_code="delivery_expired", updated_at=stamp, completed_at=stamp))
+    # An interrupted POST has an ambiguous outcome. Record it and never retry.
+    db.execute(update(DiscordJob).where(
+        DiscordJob.state.in_(("sending", "claimed")),
+        or_(DiscordJob.updated_at < (now - timedelta(minutes=10)).isoformat(),
+            (DiscordJob.updated_at.is_(None) & (DiscordJob.created < timestamp - 600)))
+    ).values(state="failed", failure_code="delivery_outcome_unknown",
+             updated_at=stamp, completed_at=stamp))
+    db.execute(delete(DiscordJob).where(
+        DiscordJob.state.in_(("delivered", "failed", "expired", "cancelled")),
+        DiscordJob.completed_at < (now - timedelta(days=30)).isoformat()))
+    db.commit()
+    # Bulk UPDATEs must be reflected if the caller already loaded this job
+    # in its session (for example, while queueing or inspecting a test job).
+    db.expire_all()
+
+
 def drain(db, now, transport=send_message):
+    expire_and_trim(db, now)
     encryptor = cipher()
     if encryptor is None:
         return 0
     timestamp = int(now.timestamp())
-    db.execute(delete(DiscordJob).where(DiscordJob.created < timestamp - 7200))
-    db.commit()
+    stamp = now.isoformat()
     candidates = db.scalars(select(DiscordJob.id).where(
         DiscordJob.state == "pending").order_by(DiscordJob.created).limit(4)).all()
     sent = 0
@@ -151,7 +188,8 @@ def drain(db, now, transport=send_message):
         # Claim atomically before network I/O. Ambiguous failures never retry,
         # since a timed-out POST may already have delivered the message.
         claimed = db.execute(update(DiscordJob).where(
-            DiscordJob.id == ident, DiscordJob.state == "pending").values(state="claimed")).rowcount
+            DiscordJob.id == ident, DiscordJob.state == "pending").values(
+                state="sending", failure_code=None, updated_at=stamp)).rowcount
         db.commit()
         if not claimed:
             continue
@@ -163,6 +201,8 @@ def drain(db, now, transport=send_message):
         target = endpoint or channel
         if target is None or (endpoint is not None and (endpoint.user_id != job.user_id or not endpoint.enabled)):
             job.state = "cancelled"
+            job.failure_code = "webhook_unavailable"
+            job.updated_at = job.completed_at = datetime.now(UTC).isoformat()
             db.commit()
             continue
         if job.wish_id is not None:
@@ -172,6 +212,8 @@ def drain(db, now, transport=send_message):
                     or (rule.discord_webhook_ids and job.webhook_id not in rule.discord_webhook_ids)
                     or timestamp - target.last_delivery < target.cooldown_minutes * 60):
                 job.state = "cancelled"
+                job.failure_code = "watch_preferences_changed"
+                job.updated_at = job.completed_at = datetime.now(UTC).isoformat()
                 db.commit()
                 continue
             target.last_delivery = timestamp
@@ -179,9 +221,15 @@ def drain(db, now, transport=send_message):
             url = encryptor.decrypt(target.encrypted_url.encode()).decode()
         except (InvalidToken, UnicodeError):
             url = ""
-        delivered = bool(url and transport(url, job.content))
+        outcome = transport(url, job.content) if url else (False, "webhook_unavailable")
+        if isinstance(outcome, tuple):
+            delivered, failure = bool(outcome[0]), outcome[1]
+        else:
+            delivered, failure = bool(outcome), (None if outcome else "delivery_failed")
         target.status = "delivered" if delivered else "failed"
         job.state = target.status
+        job.failure_code = None if delivered else str(failure or "delivery_failed")[:64]
+        job.updated_at = job.completed_at = datetime.now(UTC).isoformat()
         sent += int(delivered)
         db.commit()
     return sent
