@@ -442,6 +442,35 @@ space was 12 GiB. Container memory was web 77 MiB, worker 73 MiB, API 98 MiB,
 Redis 8 MiB and PostgreSQL 44 MiB. No temporary build or research artifact is
 retained in the repository.
 
+### 2026-12-30 booking-window scanner deployment
+
+Commit `677d97fd950c975745e50c24e2aedba0f130d865` passed CI run
+`52586878971` (API, web/Playwright and Compose) and deployed with the existing
+`infra/production/ops.py deploy` command. Alembic is at `0012`. API, web,
+PostgreSQL and Redis Docker health checks passed; persisted worker status was
+`healthy`. Origin and Cloudflare-edge `/api/ready` both returned HTTP 200.
+Nginx's config test passed before reload. The host still listens on 443 and
+SSH only; port 80 has no listener. The existing Cloudflare IPv4/IPv6 ingress
+allowlist and private application-container networking remain in place.
+
+The persisted schedule retains its 12-hour interval and six discovery-check
+per-run maximum. New settings default to 12 upstream request units per run and
+per UTC day, two scanner units/minute with six provider units reserved for
+interactive searches, a party size of two, 1/2-night return probes, and a
+30-day early target every fourth run. Frontier's search requests two units per
+route/date query. The first post-deploy scheduled pass spent two units and
+recorded one provider-observed route task (`DTW-DFW`); a queued return task was
+left queued when the daily request budget was reached. It did not report those
+queued checks as empty inventory. No additional manual provider search or
+Discord test message was sent.
+
+Resource snapshot before deployment: 652 MiB available RAM, 14 GiB free disk;
+web 54 MiB, worker 69 MiB, API 107 MiB, Redis 9 MiB and PostgreSQL 38 MiB.
+After deployment: 671 MiB available RAM, 14 GiB free disk; web 40 MiB, worker
+72 MiB, API 87 MiB, Redis 10 MiB and PostgreSQL 44 MiB. No temporary local
+build or research artifacts remain. The candidate catalog still retains only
+its latest BTS month, so seasonal frequency scoring remains a data limitation.
+
 Discord system-wide delivery is enabled, but each user's webhook and watch
 remain opt-in; no real channel was contacted during acceptance. Email and
 browser push remain disabled. Protected integration files belong under
