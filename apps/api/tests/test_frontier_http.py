@@ -336,6 +336,19 @@ def test_time_only_fields_support_overnights_connections_and_duration_fallback()
     assert "calculated from listed leg durations" in quotes[0].conditions
 
 
+def test_station_code_whitespace_does_not_drop_known_airport_timezones():
+    observed = flight(origin=" DFW ", destination=" SEA ")
+    observed["legs"][0]["departureStation"] = " DFW "
+    observed["legs"][0]["arrivalStation"] = " DEN "
+    observed["legs"][1]["departureStation"] = " DEN "
+    observed["legs"][1]["arrivalStation"] = " SEA "
+    quotes = normalize_flights([observed], "DFW", "SEA", 1,
+                               datetime.now(UTC), travel_date=date(2026, 12, 29))
+    assert len(quotes) == 4
+    assert quotes[0].segments[0].origin == "DFW"
+    assert quotes[0].segments[-1].destination == "SEA"
+
+
 def test_malformed_individual_itinerary_is_skipped_with_partial_coverage_preserved():
     valid = flight()
     invalid = flight()

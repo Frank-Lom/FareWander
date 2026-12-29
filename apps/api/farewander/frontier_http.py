@@ -208,8 +208,11 @@ def _segment_rows(flight, requested_origin, requested_destination, travel_date):
         if not isinstance(leg, dict):
             raise ProviderFailure("response_schema_failure", stage="flight_search",
                                   missing_fields=["flight.legs[]"])
-        origin = str(leg.get("departureStation") or "").upper()
-        destination = str(leg.get("arrivalStation") or "").upper()
+        # Treat station identifiers as protocol text. Some responses include
+        # surrounding whitespace, which otherwise turns a known airport into
+        # an apparently unknown timezone and discards the itinerary.
+        origin = str(leg.get("departureStation") or "").strip().upper()
+        destination = str(leg.get("arrivalStation") or "").strip().upper()
         number = str(leg.get("flightNumber") or "").strip()
         carrier = str(leg.get("carrierCode") or "F9").upper()
         if not origin or not destination or not number:
