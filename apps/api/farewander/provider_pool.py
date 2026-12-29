@@ -37,6 +37,7 @@ class Source:
     access_blocked: bool = False
     failures: int = 0
     retry_at: float = 0
+    cooldown_seconds: int = 0
     requests: int = 0
     errors: int = 0
     cache_hits: int = 0
@@ -194,7 +195,7 @@ class ProviderPool:
                     source.last_diagnostic = exc.diagnostic
                     if exc.code in {"access_blocked", "authentication"}:
                         self._persist_block(source, exc.code)
-                    delay = min(300, 2 ** min(source.failures, 8))
+                    delay = max(min(300, 2 ** min(source.failures, 8)), source.cooldown_seconds)
                     retry_after = exc.diagnostic.get("retry_after")
                     if exc.code == "rate_limited" and retry_after:
                         try:

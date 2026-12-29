@@ -73,6 +73,12 @@ class ApplicationSettings(BaseModel):
     max_destinations: int = Field(default=12, ge=1, le=12)
     max_search_days: int = Field(default=180, ge=1, le=365)
     notification_limit_per_hour: int = Field(default=20, ge=1, le=120)
+    provider_enabled: bool = True
+    provider_requests_per_minute: int = Field(default=12, ge=1, le=60)
+    provider_max_concurrency: int = Field(default=1, ge=1, le=1)
+    provider_cache_ttl_seconds: int = Field(default=1800, ge=300, le=21600)
+    provider_failure_cooldown_seconds: int = Field(default=300, ge=30, le=86400)
+    observation_retention_days: int = Field(default=30, ge=1, le=90)
 
 
 class ScheduleUpdate(BaseModel):

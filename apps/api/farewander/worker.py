@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import time
+from dataclasses import replace
 from hashlib import sha256
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -26,9 +27,9 @@ def blocking_redis_client(url):
     return redis.Redis.from_url(url, socket_connect_timeout=0.3, socket_timeout=35) if url else None
 
 
-def scan_route_candidates(db, pool, schedule_config, now, history_days):
+def scan_route_candidates(db, pool, schedule_config, now, history_days, provider_enabled=True):
     """Run a small rotating candidate queue only after explicit owner enablement."""
-    if not schedule_config.get("discovery_enabled", False) or pool.demo:
+    if not provider_enabled or not schedule_config.get("discovery_enabled", False) or pool.demo:
         return 0
     budget = min(6, max(0, int(schedule_config.get("discovery_budget_per_run", 0))))
     if not budget:
@@ -142,9 +143,13 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
             db.add(worker)
         settings_row = db.get(RuntimeSetting, "schedule")
         schedule_config = settings_row.value if settings_row else {}
+        app_settings_row = db.get(RuntimeSetting, "application_settings")
+        app_settings = app_settings_row.value if app_settings_row else {}
+        provider_enabled = bool(app_settings.get("provider_enabled", True))
         max_wishes = min(30, max(1, int(schedule_config.get("max_wishes_per_run", max_wishes))))
         history_days = min(90, max(1, int(schedule_config.get(
             "history_days", os.getenv("FARE_HISTORY_DAYS", str(history_days))))))
+        history_days = min(history_days, int(app_settings.get("observation_retention_days", history_days)))
         audit_days = min(365, max(1, int(schedule_config.get("audit_days", 90))))
         channels_row = db.get(RuntimeSetting, "notification_channels")
         channels = channels_row.value if channels_row else {}
@@ -171,6 +176,16 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
         recorded = set()
         if pool is None:
             pool, _, _ = make_provider_pool(SearchCache(os.getenv("REDIS_URL")))
+        for source in pool.sources:
+            if not source.capabilities.demo:
+                if hasattr(source.capabilities, "requests_per_minute"):
+                    source.capabilities = replace(
+                        source.capabilities,
+                        requests_per_minute=int(app_settings.get("provider_requests_per_minute",
+                                                                 source.capabilities.requests_per_minute)),
+                        ttl_seconds=int(app_settings.get("provider_cache_ttl_seconds",
+                                                         source.capabilities.ttl_seconds)))
+                source.cooldown_seconds = int(app_settings.get("provider_failure_cooldown_seconds", 300))
         for wish in wishes:
             parsed = WishInput.model_validate(wish.payload)
             scanned += 1
@@ -179,7 +194,7 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
             if key not in matches:
                 adapter = next((source.adapter for source in pool.sources
                                 if hasattr(source.adapter, "plan") and source.capabilities.demo == pool.demo), None)
-                planned = adapter.plan(query) if adapter else []
+                planned = adapter.plan(query) if adapter and provider_enabled else []
                 stamp = datetime.now(UTC).isoformat()
                 task_rows = {}
                 for origin, destination, day in planned:
@@ -195,7 +210,7 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
                     task_rows[(origin, destination, day)] = task
                 if task_rows:
                     db.commit()
-                observations, _ = pool.observe(query, demo=pool.demo)
+                observations, _ = pool.observe(query, demo=pool.demo) if provider_enabled else ([], ["provider_disabled"])
                 if task_rows:
                     unavailable = not observations
                     for (origin, destination, day), task in task_rows.items():
@@ -242,7 +257,7 @@ def run_once(sessions, now=None, pool=None, *, scan_id=None, max_wishes=30, hist
                                 schedule(db, channel, now, trip_message(preview(trip)), wish_id=wish.id,
                                          ident=f"{wish.id}:{trip.id}:{trip.total_cents}")
                     queued += queue_for_wish(db, wish, trip, now, channels)
-        discovery_scanned = scan_route_candidates(db, pool, schedule_config, now, history_days)
+        discovery_scanned = scan_route_candidates(db, pool, schedule_config, now, history_days, provider_enabled)
         trim_history(db, now, history_days)
         sent = drain(db, now) if channels.get("discord", False) else 0
         sent += drain_deliveries(db, now)

@@ -7,6 +7,7 @@ import shutil
 import resource
 import secrets
 import time
+from dataclasses import replace
 from collections import OrderedDict, deque
 from datetime import UTC, datetime, timedelta
 from threading import Lock
@@ -236,6 +237,18 @@ def create_app(database_url=None):
         if cached is not None:
             return {**cached, "calendar": cached.get("calendar", []) if app.state.flags.get("calendar_enabled", True) else [],
                     "cache": "hit", "cache_backend": app.state.cache.mode}
+        with sessions() as db:
+            runtime = db.get(RuntimeSetting, "application_settings")
+            runtime = runtime.value if runtime else {}
+        if not runtime.get("provider_enabled", True):
+            raise HTTPException(503, "Live provider is disabled by the administrator; no cached result is available")
+        for source in app.state.providers.sources:
+            if not source.capabilities.demo:
+                source.capabilities = replace(
+                    source.capabilities,
+                    requests_per_minute=int(runtime.get("provider_requests_per_minute", source.capabilities.requests_per_minute)),
+                    ttl_seconds=int(runtime.get("provider_cache_ttl_seconds", source.capabilities.ttl_seconds)))
+                source.cooldown_seconds = int(runtime.get("provider_failure_cooldown_seconds", 300))
         observations, unavailable = app.state.providers.observe(query, demo=app.state.demo)
         if observations and not app.state.demo:
             with sessions() as db:
@@ -758,7 +771,11 @@ def create_app(database_url=None):
         app_settings_row = db.get(RuntimeSetting, "application_settings")
         app_settings = {"registration_enabled": True, "max_party_size": 9, "max_origins": 8,
                         "max_destinations": 12, "max_search_days": 180,
-                        "notification_limit_per_hour": 20, **(app_settings_row.value if app_settings_row else {})}
+                        "notification_limit_per_hour": 20, "provider_enabled": True,
+                        "provider_requests_per_minute": 12, "provider_max_concurrency": 1,
+                        "provider_cache_ttl_seconds": 1800, "provider_failure_cooldown_seconds": 300,
+                        "observation_retention_days": 30,
+                        **(app_settings_row.value if app_settings_row else {})}
         user_query = select(User).order_by(User.username)
         search_text = q.strip()[:64]
         if search_text:

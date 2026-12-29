@@ -138,10 +138,14 @@ def test_admin_runtime_limits_user_search_and_password_reset(client):
     assert client.patch(f"/api/admin/users/{user_id}", headers=admin,
                         json={"active": True}).status_code == 200
     settings = {"registration_enabled": False, "max_party_size": 3, "max_origins": 2,
-                "max_destinations": 4, "max_search_days": 30, "notification_limit_per_hour": 5}
+                "max_destinations": 4, "max_search_days": 30, "notification_limit_per_hour": 5,
+                "provider_enabled": False}
     assert client.put("/api/admin/application-settings", headers=admin, json=settings).status_code == 200
+    assert client.get("/api/admin/dashboard", headers=admin).json()["application_settings"]["provider_enabled"] is False
     assert client.post("/api/auth/register", json={"username": "blocked_signup",
                                                    "password": "blocked-secure-password"}).status_code == 403
+    assert client.post("/api/search", json={"origins": ["DFW"], "destinations": ["LAS"],
+                                             "party": 2}).status_code == 503
     assert client.post("/api/search", json={"origins": ["DFW"], "destinations": ["LAS"],
                                              "party": 4}).status_code == 422
     owner = client.get("/api/admin/dashboard?q=admin", headers=admin).json()["users"]
