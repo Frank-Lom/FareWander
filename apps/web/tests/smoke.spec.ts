@@ -31,16 +31,17 @@ test('demo discovery, detail, budget, empty state and accessibility', async ({ p
 });
 
 test('normal browser search sends the configured same-origin request', async ({ page }) => {
-  const searchOrigins: string[] = [];
+  const searchOrigins: Promise<string>[] = [];
   page.on('request', request => {
     if (request.url().includes('/api/search') && request.method() === 'POST') {
-      searchOrigins.push(request.headers().origin || '');
+      searchOrigins.push(request.allHeaders().then(headers => headers.origin || ''));
     }
   });
   await page.goto('/discover');
   await expect(page.locator('.trip-card').first()).toBeVisible();
-  expect(searchOrigins.length).toBeGreaterThan(0);
-  expect(searchOrigins.every(origin => origin === new URL(page.url()).origin)).toBeTruthy();
+  const origins = await Promise.all(searchOrigins);
+  expect(origins.length).toBeGreaterThan(0);
+  expect(origins.every(origin => origin === new URL(page.url()).origin)).toBeTruthy();
 });
 
 test('account, saved dream trips and protected diagnostics', async ({ page }) => {
