@@ -372,14 +372,31 @@ priority-origin batch and 1,328 days for the full catalog under the nominal
 budget. Rotation advances route and date cursors independently, so coverage
 does not remain on the first routes.
 
-The first production scan after enabling discovery reached the Frontier HTTP
-provider and received HTTP 200 for DFW-SEA on 2026-12-30. FareWander rejected
-that response because SEA was absent from the previous small airport timezone
-list (`response_schema_failure`, missing `leg.arrivalStation.timezone`). The
-scan did not record empty inventory or fare observations. This exposed the
-need for nationwide airport metadata. The pinned airport catalog and an offline
-normalization regression test now cover SEA and the current route-candidate
-airport set; this parser correction is pending its own CI and rollout.
+The first production scan before the airport metadata correction received
+HTTP 200 for DFW-SEA on 2026-12-30, but the parser reported
+`response_schema_failure` because SEA was absent from the previous small
+timezone list. After the pinned airport catalog passed CI and was deployed, the
+restarted worker completed five queued real checks and stored 114 fare
+observations: two route tasks were `observed` (DFW-LAS, DFW-DTW) and three were
+`checked_partial` (DFW-SLC, DFW-JAX, DFW-TUS). The previous DFW-SEA task was not
+automatically retried, so live DFW-SEA normalization remains unverified.
+
+A bounded live DFW-to-Anywhere search for two adults returned HTTP 200, 27
+provider-observed matches, one calendar day, three GoWild, 12 Discount Den and
+12 Standard matches. It was explicitly marked partial and no award fares were
+returned. A bounded DFW-LAS round-trip search returned HTTP 200 with 1,032
+matches (the API returned its 200-trip cap), all displayed combinations in
+that response were paid outbound plus paid return. The search included
+observed return itineraries, but provider return-status metadata remained
+`unknown`; this does not prove GoWild-outbound plus paid-return combinations.
+No direct booking or availability is confirmed by these observations.
+
+A separate flexible-return request encountered a 22,656-byte HTTP 200 HTML
+response without `FlightData`, recorded as `response_schema_failure`. The
+provider is in its configured five-minute failure cooldown; it did not return
+HTTP 401, 403 or 429. No further upstream retries were made. The admin
+diagnostics show this precise parser stage/status and the dashboard shows the
+affected scan task, rather than labeling it empty inventory.
 
 The production scan worker restarted with the deployment and completed a
 scheduled pass without a worker crash after migration 0011. The migration
@@ -389,10 +406,10 @@ enabled, the encryption key remains root-managed outside Git, and there are no
 user webhooks or pending deliveries; no channel messages were sent. Owner
 password credentials were not changed.
 
-Available memory after the deployment was 598 MiB and root disk free space was
-13 GiB. The last recorded per-container memory before this deployment was web
-54 MiB, API 90 MiB, worker 68 MiB, Redis 10 MiB and PostgreSQL 48 MiB. No
-temporary build or research artifact is retained in the repository.
+After the final deployment, available memory was 564 MiB and root disk free
+space was 12 GiB. Container memory was web 77 MiB, worker 73 MiB, API 98 MiB,
+Redis 8 MiB and PostgreSQL 44 MiB. No temporary build or research artifact is
+retained in the repository.
 
 Discord system-wide delivery is enabled, but each user's webhook and watch
 remain opt-in; no real channel was contacted during acceptance. Email and
