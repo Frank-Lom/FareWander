@@ -235,6 +235,12 @@ Public registration always creates a regular user account. It does not grant
 administrator access to the first registrant. Provision the owner token through
 the root-managed production environment and use it only at `/admin`; keep it
 outside Git and rotate it through the documented secret-management procedure.
+For owner onboarding, register the owner's account through the normal website,
+then use the owner-token console's Accounts section to promote that exact
+username to `admin`. Sign out and back in to verify the new role. Review any
+other public accounts before granting roles. The dashboard's bearer token is
+independent of the user's login and is never entered as a normal account
+password.
 
 ### Anywhere route candidates and background discovery
 
@@ -269,12 +275,19 @@ in the signed-in account's Discord settings. The webhook is encrypted in the
 database and is never returned by the API. Keep `/etc/farewander/production.env`
 and `/etc/farewander/integration-secrets` root-managed; never put the webhook,
 Fernet key, or secret file contents in Git, shell history, a ticket, or logs.
-Only after validating the `compose.discord.yaml` overlay and protected key
-mount should the owner set the `/etc/farewander/discord.enabled` marker and
-enable the global Discord switch in `/admin`. A user must separately opt in
-for each wish. A Discord test sends one real, labeled test message to that
-user's configured channel; do not run it without the channel owner's intent.
-Remove the marker and redeploy to turn external Discord delivery back off.
+Prepare a dedicated key file outside the checkout at
+`/etc/farewander/integration-secrets/data.key`, with directory owner `root:10001`
+and mode `0750`, and file owner `root:10001` and mode `0440`. Set
+`DISCORD_KEY_FILE=/etc/farewander/integration-secrets/data.key` in the root-only
+`/etc/farewander/production.env` (mode `0600`). Generate a Fernet key directly
+into that protected file; never print it in a terminal transcript. Validate
+the `compose.discord.yaml` overlay and read-only key mount before activation.
+Only then create `/etc/farewander/discord.enabled` and redeploy. The marker
+adds worker-only Discord egress. Enable the global Discord switch in `/admin`
+after deployment; each user must separately opt in for each wish. A Discord
+test sends one real, labeled test message to that user's configured channel;
+do not run it without the channel owner's intent. Remove the marker and
+redeploy to turn external Discord delivery back off.
 
 ### HTTP 403 investigation
 
