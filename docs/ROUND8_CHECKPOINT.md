@@ -1,6 +1,6 @@
 # Round 8 checkpoint
 
-Updated 2026-12-29. GitHub remains the code source of truth. Production rollout is on `f2338bc24e66df3b467b888ce8e4e303af1c7f65`.
+Updated 2026-12-29. GitHub remains the code source of truth. Production rollout is on `65546c2c7acf367a80b77e683b62bbcb074801d3`.
 
 ## Implemented in the current working tree
 
@@ -30,13 +30,14 @@ Updated 2026-12-29. GitHub remains the code source of truth. Production rollout 
 
 ## Validation and deployment
 
-- API: 75 passed, 1 skipped; Ruff passed.
-- Alembic upgrade/schema check passed on disposable SQLite; production revision is `0007`.
+- API: 78 passed, 1 skipped; Ruff passed. A subsequent focused run passed 11 tests, 1 skipped.
+- Alembic upgrade/schema check passed in GitHub Actions; production revision is `0008`.
 - GitHub Actions runs 52434418764 and 52435362268 passed API, web build/typecheck/audit, Playwright and Compose checks.
 - Production API/web/worker are healthy. PostgreSQL and Redis were not restarted. Local Origin CA TLS and public IPv4/IPv6 readiness passed. Port 80 remains unbound; port 443 remains restricted by the existing Cloudflare IPv4/IPv6 sets.
 - Worker health persists a next check 12 hours after its last successful scan. It currently has no active wishes.
 - At the final snapshot, available RAM was 683 MiB and disk free space was 13 GiB. Containers: web 53 MiB, API 84 MiB, worker 69 MiB, Redis 8 MiB, PostgreSQL 35 MiB.
 - Removed an exited project migration container and unreferenced FareWander images. Targeted image and older-than-one-week builder cache cleanup reclaimed 0 bytes because layers remained shared/referenced. Disposable migration test database was removed.
+- Latest deployment: available memory was 649 MiB before and 648 MiB after; disk free stayed at 13 GiB. Container memory after rollout: web 54 MiB, API 90 MiB, worker 68 MiB, Redis 10 MiB, PostgreSQL 48 MiB. GitHub Actions run `52442572660` passed all API, web/Playwright and Compose jobs. Provider made zero requests; no production fare search or notification was sent.
 
 ## Remaining blocker and next action
 

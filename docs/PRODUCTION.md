@@ -295,6 +295,30 @@ same-origin application test confirms that `Origin: https://farewander.net`
 passes FareWander's origin check; it does not validate the external Cloudflare
 browser path.
 
+### 2026-12-29 Round 8 deployment check
+
+Commit `65546c2c7acf367a80b77e683b62bbcb074801d3` deployed successfully with
+the guarded production script. Migration `0008` is active. API, web and worker
+are healthy; Redis and PostgreSQL stayed running. Origin TLS verification and
+public readiness returned 200 over IPv4 and IPv6. The origin listens on 443
+only, TCP 80 has no listener and remains dropped, and new origin TCP 443 is
+restricted to the Cloudflare IPv4/IPv6 sets. `www` and HTTP redirects retained
+the tested path and query. The authenticated owner dashboard returned
+`Cache-Control: no-store`.
+
+At deployment check time the persistent route catalog had one provider-observed
+route and zero operator candidates; there were zero users and no scheduled
+candidate scan configuration. The effective schedule remains the 12-hour
+default with discovery disabled and budget zero. The live provider was healthy,
+but made zero requests during this check. No real flight search or notification
+was sent. An operator-supplied route list and a successful normal browser search
+are still required before the requested Round 8 trip scenarios can be accepted.
+
+Available memory was 649 MiB before and 648 MiB after rollout; root disk free
+space remained 13 GiB. After rollout, container memory was web 54 MiB, API 90
+MiB, worker 68 MiB, Redis 10 MiB and PostgreSQL 48 MiB. No temporary build or
+research artifact remained in the repository.
+
 Email, browser push and Discord integrations remain disabled unless explicitly
 approved. Their protected files belong under
 `/etc/farewander/integration-secrets` with directory mode `0750` and
