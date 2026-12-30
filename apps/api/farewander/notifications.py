@@ -17,12 +17,26 @@ def preview(trip: Trip):
     message = ("DEMO — synthetic example, not a live fare or reservation. Nothing has been sent."
                if trip.demo else
                "Unofficial provider observation, not a reservation. Recheck the supplier before travel.")
+    outbound = trip.outbound
+    inbound = trip.inbound
+    observed = trip.outbound.observed_at
+    age = (datetime.now(UTC) - observed.astimezone(UTC)).total_seconds()
+    freshness = "fresh" if age <= 6 * 3600 else "stale" if age > 24 * 3600 else "aging"
     return {"demo": trip.demo, "delivery": "preview_only", "source": trip.source, "party": trip.party,
             "origin": trip.outbound.segments[0].origin,
             "destination": trip.outbound.segments[-1].destination,
             "outbound_at": trip.outbound.segments[0].departure.isoformat(),
-            "return_at": trip.inbound.segments[0].departure.isoformat() if trip.inbound else None,
+            "outbound_arrival_at": trip.outbound.segments[-1].arrival.isoformat(),
+            "return_at": inbound.segments[0].departure.isoformat() if inbound else None,
+            "return_arrival_at": inbound.segments[-1].arrival.isoformat() if inbound else None,
+            "return_observed_at": inbound.observed_at.isoformat() if inbound else None,
             "return_status": trip.return_status, "indicative_total_cents": trip.total_cents,
+            "observation_freshness": freshness,
+            "per_person_cents": trip.per_person_cents,
+            "fare_tier": (outbound.fare_tier or outbound.fare_mode or "unknown"),
+            "stay_hours": trip.stay_hours,
+            "outbound_booking_url": outbound.booking_url,
+            "return_booking_url": inbound.booking_url if inbound else None,
             "award_miles_party": trip.award_miles_party,
             "fees": "Synthetic fees" if trip.demo else "Reported cash fare/fees; optional baggage and final checkout price may differ",
             "observed_at": trip.outbound.observed_at.isoformat(), "bookable": False,

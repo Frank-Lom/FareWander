@@ -132,6 +132,7 @@ class DiscordWebhook(Base):
     cooldown_minutes: Mapped[int] = mapped_column(Integer, default=30, server_default="30")
     last_test: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     last_delivery: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_validation: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     status: Mapped[str] = mapped_column(String(32), default="ready", server_default="ready")
 
 
@@ -147,6 +148,7 @@ class DiscordJob(Base):
     updated_at: Mapped[str | None] = mapped_column(String(40))
     completed_at: Mapped[str | None] = mapped_column(String(40))
     failure_code: Mapped[str | None] = mapped_column(String(64))
+    failure_diagnostic: Mapped[dict | None] = mapped_column(JSON)
 
 
 class RuntimeSetting(Base):

@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+import json
 
 from cryptography.fernet import Fernet
 from sqlalchemy import select
@@ -49,7 +50,31 @@ def test_webhook_test_wakes_delivery_queue_without_queuing_a_scan(client, monkey
         job = db.get(DiscordJob, response.json()["job_id"])
         assert job and job.state == "pending"
         assert job.webhook_id == webhook_id
+        test_payload = json.loads(job.content)
+        assert test_payload["allowed_mentions"] == {"parse": []}
+        assert test_payload["embeds"][0]["title"] == "FareWander test notification"
+        assert test_payload["embeds"][0]["timestamp"].endswith("Z")
         assert db.scalar(select(ScanRun.id)) is None
+
+
+def test_read_only_validation_is_owner_scoped_and_does_not_queue_delivery(client, monkeypatch):
+    headers, _address, webhook_id, _user_id = discord_user(client, monkeypatch)
+    calls = []
+    monkeypatch.setattr("farewander.main.validate_webhook", lambda url: calls.append(url) or
+                        (True, {"category": "valid", "http_status": 200}))
+    response = client.post(f"/api/discord/webhooks/{webhook_id}/validate", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["valid"] is True
+    assert response.json()["diagnostic"]["category"] == "valid"
+    assert calls and "discord.com/api/webhooks/" in calls[0]
+    with client.app.state.sessions() as db:
+        assert db.scalar(select(DiscordJob.id)) is None
+
+    second = client.post("/api/auth/register", json={"username": "other-owner",
+                           "password": "another-test-passphrase-24"})
+    denied = client.post(f"/api/discord/webhooks/{webhook_id}/validate", headers={
+        "X-CSRF-Token": second.json()["csrf_token"]})
+    assert denied.status_code == 404
 
 
 def test_delivery_loop_is_independent_of_flight_provider(client, monkeypatch):

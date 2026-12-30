@@ -24,7 +24,7 @@ from .admin import (ApplicationSettings, PasswordReset, PROVIDER_CAPABILITIES, C
                     ProviderInput, PushSubscriptionInput, RouteCandidateBatch, RouteCatalogUpdate, ScheduleUpdate, UserUpdate,
                     encrypt_provider_credential, provider_public, runtime_channel_ready, secret_cipher)
 from .discord import (DiscordSettings, DiscordWebhookInput, DiscordWebhookUpdate, cipher,
-                      protect, schedule, schedule_webhook)
+                      protect, schedule, schedule_webhook, trip_message, validate_webhook)
 from .delivery import email_ready, push_ready
 from .fare_imports import FareModelInput, import_hash, normalize_fare_model
 from .matching import ranked_trips
@@ -39,6 +39,24 @@ from .storage import (AccountPreference, AdminAudit, AlertEvent, DeliveryJob, Di
 from .storage import UserFareImport
 
 logger = logging.getLogger("farewander")
+
+
+def discord_error_description(diagnostic):
+    category = (diagnostic or {}).get("category")
+    return {
+        "invalid_or_deleted_webhook": "Discord could not find this webhook. Check whether it still exists in the channel.",
+        "missing_permissions": "Discord reports missing permissions. Check the channel and webhook permissions.",
+        "invalid_payload": "Discord rejected the message format. The message was not delivered.",
+        "rate_limited": "Discord is rate limiting this webhook. Wait for the indicated retry interval.",
+        "cloudflare_rejection": "Discord's edge rejected the request before webhook validation. Check the User-Agent and retry later.",
+        "upstream_forbidden": "Discord refused this request. The response did not identify a specific permission or webhook error.",
+        "upstream_server_error": "Discord returned a server error. Try again after the provider recovers.",
+        "dns_resolution_failed": "The worker could not resolve Discord's hostname.",
+        "tls_failure": "The worker could not establish a verified TLS connection to Discord.",
+        "delivery_timeout": "The connection to Discord timed out. Delivery was not retried automatically.",
+        "network_failure": "The worker could not connect to Discord. Check outbound network connectivity.",
+        "invalid_webhook_format": "The saved destination is not a supported Discord webhook URL.",
+    }.get(category, "Discord delivery failed. See the sanitized status details.")
 
 
 def create_app(database_url=None):
@@ -535,7 +553,12 @@ def create_app(database_url=None):
                 "status": channel.status if channel else None,
                 "cooldown_minutes": channel.cooldown_minutes if channel else 30,
                 "webhooks": [{"id": endpoint.id, "name": endpoint.name, "enabled": endpoint.enabled,
-                              "status": endpoint.status, "cooldown_minutes": endpoint.cooldown_minutes}
+                              "status": endpoint.status, "cooldown_minutes": endpoint.cooldown_minutes,
+                              "last_success_at": db.scalar(select(DiscordJob.completed_at).where(
+                                  DiscordJob.webhook_id == endpoint.id, DiscordJob.state == "delivered")
+                                  .order_by(DiscordJob.completed_at.desc()).limit(1)),
+                              "next_test_at": endpoint.last_test + 60 if endpoint.last_test else 0,
+                              "last_validation_at": endpoint.last_validation or 0}
                              for endpoint in endpoints],
                 "delivery_available": bool(global_row and global_row.value.get("discord"))
                                       and runtime_channel_ready("discord")}
@@ -561,6 +584,33 @@ def create_app(database_url=None):
             raise HTTPException(409, "A webhook with that name already exists") from None
         return {"id": endpoint.id, "name": endpoint.name, "enabled": endpoint.enabled,
                 "cooldown_minutes": endpoint.cooldown_minutes, "status": endpoint.status}
+
+    @app.post("/api/discord/webhooks/{webhook_id}/validate")
+    def validate_discord_webhook(webhook_id: str, session=Depends(current_user), db=Depends(db_session)):
+        endpoint = db.get(DiscordWebhook, webhook_id, with_for_update=True)
+        if not endpoint or endpoint.user_id != session.user_id:
+            raise HTTPException(404, "Discord webhook not found")
+        now = datetime.now(UTC)
+        remaining = (endpoint.last_validation or 0) + 15 - int(now.timestamp())
+        if remaining > 0:
+            raise HTTPException(429, "Please wait before validating this webhook again",
+                                headers={"Retry-After": str(remaining)})
+        if not endpoint.enabled:
+            raise HTTPException(409, "Enable this webhook before validation")
+        encryptor = cipher()
+        if encryptor is None:
+            raise HTTPException(503, "Discord webhook encryption is unavailable")
+        try:
+            url = encryptor.decrypt(endpoint.encrypted_url.encode()).decode()
+        except Exception:
+            raise HTTPException(503, "Saved webhook could not be decrypted") from None
+        valid, diagnostic = validate_webhook(url)
+        endpoint.last_validation = int(now.timestamp())
+        endpoint.status = "ready" if valid else "failed"
+        db.commit()
+        return {"valid": valid, "checked_at": now.isoformat(), "diagnostic": diagnostic,
+                "message": "Discord confirmed this webhook." if valid else
+                discord_error_description(diagnostic)}
 
     @app.patch("/api/discord/webhooks/{webhook_id}")
     def update_discord_webhook(webhook_id: str, payload: DiscordWebhookUpdate,
@@ -620,11 +670,11 @@ def create_app(database_url=None):
                 or not runtime_channel_ready("discord"):
             raise HTTPException(409, "Discord delivery is not enabled by the operator")
         job_id = schedule_webhook(db, endpoint, datetime.now(UTC),
-                                  "FareWander TEST · Explicit user-requested Discord test.")
+                                  trip_message({}, test=True))
         if not job_id:
             raise HTTPException(429, "Wait at least one minute between test notifications")
         wake_delivery_worker()
-        return {"status": "queued", "job_id": job_id}
+        return {"status": "queued", "job_id": job_id, "next_test_at": endpoint.last_test + 60}
 
     @app.get("/api/notification-preferences")
     def notification_preferences(session=Depends(current_user), db=Depends(db_session)):
@@ -715,7 +765,8 @@ def create_app(database_url=None):
                            "status": "queued" if row.state == "pending" else row.state,
                            "created_at": datetime.fromtimestamp(row.created, UTC).isoformat(),
                            "updated_at": row.updated_at, "completed_at": row.completed_at,
-                           "failure_code": row.failure_code} for row in discord_rows]}
+                           "failure_code": row.failure_code, "failure_diagnostic": row.failure_diagnostic,
+                           "webhook_id": row.webhook_id, "is_test": row.wish_id is None} for row in discord_rows]}
 
     @app.post("/api/notifications/{channel}/test", status_code=202)
     def test_notification(channel: str, session=Depends(current_user), db=Depends(db_session)):
